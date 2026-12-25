@@ -3419,6 +3419,20 @@ pub enum Action {
     /// Shows a downloaded sticker large, with a favorite toggle.
     PreviewSticker(PathBuf),
     CloseStickerPreview,
+    /// Plays (or replays from 0:00) the active enlarged sticker preview's audio clip.
+    PlayStickerPreviewAudio {
+        key: String,
+        path: PathBuf,
+        replay: bool,
+    },
+    /// Pauses or resumes the active enlarged sticker preview's audio clip.
+    ToggleStickerPreviewAudio {
+        path: PathBuf,
+    },
+    /// Stops the active enlarged sticker preview's audio clip cleanly.
+    StopStickerPreviewAudio,
+    /// Mutes or unmutes audio in the enlarged sticker preview.
+    ToggleStickerPreviewMute,
     OpenFile(PathBuf),
     /// Opens ZapFast's log, or shows it in its folder when no application
     /// takes it, and says so when neither works.

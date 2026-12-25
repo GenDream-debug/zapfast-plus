@@ -49,6 +49,8 @@ struct Decoded {
 
 struct Playing {
     frames: Vec<(TextureHandle, Duration)>,
+    /// Cumulative end timestamps for O(log N) frame lookup on long animations.
+    ends: Vec<Duration>,
     total: Duration,
     started: Instant,
     last_drawn: Instant,
@@ -213,12 +215,14 @@ fn frame_inner(
             }
             Some(decoded) if !decoded.frames.is_empty() => {
                 let mut total = Duration::ZERO;
+                let mut ends = Vec::with_capacity(decoded.frames.len());
                 let frames: Vec<_> = decoded
                     .frames
                     .into_iter()
                     .enumerate()
                     .map(|(index, (image, delay))| {
                         total += delay;
+                        ends.push(total);
                         let name = format!("{}#{index}", arrived_path.display());
                         (ctx.load_texture(name, image, TextureOptions::LINEAR), delay)
                     })
@@ -226,6 +230,7 @@ fn frame_inner(
                 let animating = complete && frames.len() > 1;
                 Entry::Ready(Playing {
                     frames,
+                    ends,
                     total: total.max(Duration::from_millis(50)),
                     started: Instant::now(),
                     last_drawn: Instant::now(),
@@ -318,18 +323,18 @@ fn frame_inner(
                 playing.animating = true;
             }
             let elapsed = sync_position.unwrap_or_else(|| now.duration_since(playing.started));
-            let mut position =
+            let position =
                 Duration::from_nanos((elapsed.as_nanos() % playing.total.as_nanos()) as u64);
-            let mut chosen = 0;
-            let mut until_next = Duration::from_millis(33);
-            for (index, (_, delay)) in playing.frames.iter().enumerate() {
-                if position < *delay {
-                    chosen = index;
-                    until_next = *delay - position;
-                    break;
-                }
-                position -= *delay;
-            }
+            let chosen = playing
+                .ends
+                .partition_point(|&end| end <= position)
+                .min(playing.frames.len().saturating_sub(1));
+            let until_next = playing
+                .ends
+                .get(chosen)
+                .copied()
+                .unwrap_or(playing.total)
+                .saturating_sub(position);
             if playing.frames.len() > 1 {
                 // The frame shown follows the clock, so a stepped sticker or
                 // GIF skips frames rather than slowing down.
@@ -371,6 +376,18 @@ pub fn forget(ctx: &egui::Context, path: &Path) {
     let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
     animations.entries.remove(path);
     animations.idle.remove(path);
+}
+
+#[cfg(test)]
+fn frame_ends(frames: &[(TextureHandle, Duration)]) -> Vec<Duration> {
+    let mut acc = Duration::ZERO;
+    frames
+        .iter()
+        .map(|(_, delay)| {
+            acc += *delay;
+            acc
+        })
+        .collect()
 }
 
 /// Drops everything a [`frame_with_cache`] scope holds. The idle sweep runs
@@ -1940,6 +1957,7 @@ mod tests {
             .insert(
                 path.clone(),
                 Entry::Ready(Playing {
+                    ends: frame_ends(&frames),
                     frames,
                     total: Duration::from_secs(120),
                     // Without a playback-state reset, the next animated pass
@@ -2016,6 +2034,7 @@ mod tests {
             .insert(
                 path.clone(),
                 Entry::Ready(Playing {
+                    ends: frame_ends(&frames),
                     frames,
                     total: Duration::from_secs(120),
                     started: Instant::now(),
@@ -2081,16 +2100,20 @@ mod tests {
             .entries
             .insert(
                 stale.clone(),
-                Entry::Ready(Playing {
-                    frames: frames("stale"),
-                    total: Duration::from_secs(120),
-                    started: Instant::now(),
-                    last_drawn: Instant::now() - IDLE - Duration::from_secs(10),
-                    animating: false,
-                    played_in: 0,
-                    complete: true,
-                    upgrading: false,
-                }),
+                {
+                    let stale = frames("stale");
+                    Entry::Ready(Playing {
+                        ends: frame_ends(&stale),
+                        frames: stale,
+                        total: Duration::from_secs(120),
+                        started: Instant::now(),
+                        last_drawn: Instant::now() - IDLE - Duration::from_secs(10),
+                        animating: false,
+                        played_in: 0,
+                        complete: true,
+                        upgrading: false,
+                    })
+                },
             );
         cache(&ctx)
             .0
@@ -2099,16 +2122,20 @@ mod tests {
             .entries
             .insert(
                 fresh.clone(),
-                Entry::Ready(Playing {
-                    frames: frames("fresh"),
-                    total: Duration::from_secs(120),
-                    started: Instant::now(),
-                    last_drawn: Instant::now(),
-                    animating: false,
-                    played_in: 0,
-                    complete: true,
-                    upgrading: false,
-                }),
+                {
+                    let fresh = frames("fresh");
+                    Entry::Ready(Playing {
+                        ends: frame_ends(&fresh),
+                        frames: fresh,
+                        total: Duration::from_secs(120),
+                        started: Instant::now(),
+                        last_drawn: Instant::now(),
+                        animating: false,
+                        played_in: 0,
+                        complete: true,
+                        upgrading: false,
+                    })
+                },
             );
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -2205,6 +2232,7 @@ mod tests {
             animations.entries.insert(
                 old.clone(),
                 Entry::Ready(Playing {
+                    ends: frame_ends(&frames),
                     frames,
                     total: Duration::from_secs(10),
                     started: Instant::now(),
@@ -2286,6 +2314,7 @@ mod tests {
             animations.entries.insert(
                 old.clone(),
                 Entry::Ready(Playing {
+                    ends: frame_ends(&old_frames),
                     frames: old_frames,
                     total: Duration::from_secs(10),
                     started: Instant::now(),
@@ -2645,6 +2674,7 @@ mod tests {
                 .insert(
                     path.clone(),
                     Entry::Ready(Playing {
+                        ends: frame_ends(&playing_frames),
                         frames: playing_frames,
                         total: Duration::from_secs(120),
                         started: Instant::now(),

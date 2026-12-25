@@ -684,18 +684,31 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 // and a short accent underline. This reads faster than a bare
                 // underline on AMOLED panels and keeps the row height compact.
                 let tile = egui::CornerRadius::same(9);
+                let hover_t = ui.ctx().animate_bool_with_time(
+                    resp.id.with("tab-hover"),
+                    resp.hovered() && !selected && !app.window_minimized,
+                    0.10,
+                );
                 let wash = if selected {
                     palette.accent.gamma_multiply(0.16)
-                } else if resp.hovered() {
-                    palette.surface_hover
+                } else if hover_t > 0.0 {
+                    theme::blend(
+                        palette.surface.gamma_multiply(0.85),
+                        palette.surface_hover,
+                        hover_t,
+                    )
                 } else {
                     palette.surface.gamma_multiply(0.85)
                 };
                 ui.painter().rect_filled(rect, tile, wash);
                 let border = if selected {
                     palette.accent.gamma_multiply(0.6)
-                } else if resp.hovered() {
-                    palette.outline
+                } else if hover_t > 0.0 {
+                    theme::blend(
+                        palette.outline.gamma_multiply(0.45),
+                        palette.outline,
+                        hover_t,
+                    )
                 } else {
                     palette.outline.gamma_multiply(0.45)
                 };
@@ -707,10 +720,12 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                 );
                 let color = if selected {
                     palette.accent
+                } else if hover_t > 0.0 {
+                    theme::blend(palette.secondary, palette.text, hover_t)
                 } else {
                     palette.secondary
                 };
-                let galley = ui.painter().layout_no_wrap(
+                let mut job = egui::text::LayoutJob::simple_singleline(
                     text,
                     if selected {
                         theme::semibold(12.0)
@@ -719,6 +734,13 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
                     },
                     color,
                 );
+                job.wrap = egui::text::TextWrapping {
+                    max_width: (rect.width() - 8.0).max(0.0),
+                    max_rows: 1,
+                    break_anywhere: true,
+                    overflow_character: Some('\u{2026}'),
+                };
+                let galley = ui.painter().layout_job(job);
                 let pos = pos2(
                     rect.center().x - galley.size().x / 2.0,
                     rect.center().y - galley.size().y / 2.0,
@@ -1633,10 +1655,20 @@ fn person_row(
         ui.ctx().data_mut(|data| data.remove::<String>(revealed));
     }
     if ui.is_rect_visible(rect) {
+        let hover_t = ui.ctx().animate_bool_with_time(
+            response.id.with("chat-row-hover"),
+            response.hovered() && !selected && !app.window_minimized,
+            0.10,
+        );
         if selected {
             widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-        } else if response.hovered() {
-            widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+        } else if hover_t > 0.0 {
+            widgets::row_highlight(
+                ui,
+                &palette,
+                rect,
+                theme::blend(palette.panel, palette.surface_hover, hover_t),
+            );
         }
         let avatar_rect =
             Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
@@ -1696,10 +1728,20 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
         )
     });
     if ui.is_rect_visible(rect) {
+        let hover_t = ui.ctx().animate_bool_with_time(
+            response.id.with("chat-row-hover"),
+            response.hovered() && !selected && !app.window_minimized,
+            0.10,
+        );
         if selected {
             widgets::row_highlight(ui, &palette, rect, palette.surface_active);
-        } else if response.hovered() {
-            widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
+        } else if hover_t > 0.0 {
+            widgets::row_highlight(
+                ui,
+                &palette,
+                rect,
+                theme::blend(palette.panel, palette.surface_hover, hover_t),
+            );
         }
         let blur_row = app.settings.gb.privacy_blur_mode && !response.hovered();
         let avatar_rect =

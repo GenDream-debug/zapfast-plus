@@ -327,6 +327,9 @@ impl PreviewState {
     }
 }
 
+/// Dedicated player key for audio played inside the enlarged sticker preview.
+pub const STICKER_PREVIEW_AUDIO_ID: &str = "__sticker_preview__";
+
 /// A sticker from the conversation shown large on its own.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StickerPreview {
@@ -334,6 +337,8 @@ pub struct StickerPreview {
     animated: bool,
     /// The content hash, which names the favorite copy of the same sticker.
     hash: Option<String>,
+    /// Optional companion audio file (from message audio or local sidecar).
+    audio: Option<PathBuf>,
 }
 
 impl StickerPreview {
@@ -348,13 +353,31 @@ impl StickerPreview {
         } else {
             crate::archive::once::read(&path).ok()
         };
+        let audio = if lottie {
+            None
+        } else {
+            bytes
+                .as_deref()
+                .and_then(|data| {
+                    let empty = Path::new("");
+                    crate::backend::sticker_maker::find_audio_sidecar(&path, data, empty, empty)
+                })
+        };
         Self {
             animated: lottie || bytes.as_deref().is_some_and(crate::animation::webp_moves),
             hash: bytes
                 .as_deref()
                 .map(crate::backend::sticker_store::content_hash),
+            audio,
             path,
         }
+    }
+
+    pub fn with_audio(mut self, audio: Option<PathBuf>) -> Self {
+        if audio.is_some() {
+            self.audio = audio;
+        }
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -363,6 +386,10 @@ impl StickerPreview {
 
     pub fn animated(&self) -> bool {
         self.animated
+    }
+
+    pub fn audio(&self) -> Option<&Path> {
+        self.audio.as_deref()
     }
 
     /// The favorite copy of this sticker among the saved ones, if any.
@@ -502,6 +529,24 @@ mod tests {
         let missing = StickerPreview::new(dir.path().join("gone.webp"));
         assert_eq!(missing.favorite(&saved), None);
         assert!(!missing.animated());
+        assert!(missing.audio().is_none());
+    }
+
+    #[test]
+    fn sticker_preview_detects_audio_sidecar_and_lottie() {
+        let dir = tempfile::tempdir().expect("temp");
+        let sticker = dir.path().join("sound.webp");
+        let sidecar = dir.path().join("sound.audio.ogg");
+        std::fs::write(&sticker, b"webp-bytes").expect("sticker");
+        std::fs::write(&sidecar, b"OggS-fake").expect("sidecar");
+        let preview = StickerPreview::new(sticker);
+        assert_eq!(preview.audio(), Some(sidecar.as_path()));
+
+        let lottie = dir.path().join("anim.was");
+        std::fs::write(&lottie, b"PK").expect("lottie");
+        let lottie_preview = StickerPreview::new(lottie);
+        assert!(lottie_preview.animated());
+        assert!(lottie_preview.audio().is_none());
     }
 
     #[test]

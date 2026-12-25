@@ -1305,19 +1305,35 @@ pub fn mark(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
 }
 
 /// Draws the logo's shape in two flat colours, for the empty conversation's
-/// faint watermark.
+/// faint watermark: a chat bubble with a crisp lightning bolt inside.
 pub fn logo(ui: &egui::Ui, center: egui::Pos2, diameter: f32, disc: Color32, glyph: Color32) {
     ui.painter().circle_filled(center, diameter / 2.0, disc);
-    // Match `packaging/icons/zapfast-small.svg`: the bubble sits a little
-    // right of and above the centre, where its tail balances it.
-    let icon_size = diameter * 0.674;
+    let icon_size = diameter * 0.62;
     let icon_rect = egui::Rect::from_center_size(
-        center + Vec2::new(diameter * 0.009, -diameter * 0.009),
+        center + Vec2::new(0.0, -diameter * 0.01),
         Vec2::splat(icon_size),
     );
     Icon::MessageCircle
         .image(glyph, icon_size)
         .paint_at(ui, icon_rect);
+    let s = icon_size / 24.0;
+    let c = icon_rect.center();
+    // Draw the lightning bolt as two convex triangles (convex_polygon cannot
+    // fill a concave 6-vertex shape reliably).
+    let upper = vec![
+        egui::pos2(c.x + 1.0 * s, c.y - 5.2 * s),
+        egui::pos2(c.x - 3.3 * s, c.y + 0.6 * s),
+        egui::pos2(c.x + 0.4 * s, c.y + 0.6 * s),
+    ];
+    let lower = vec![
+        egui::pos2(c.x - 1.4 * s, c.y + 5.2 * s),
+        egui::pos2(c.x + 3.4 * s, c.y - 1.0 * s),
+        egui::pos2(c.x - 0.5 * s, c.y - 1.0 * s),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(upper, glyph, egui::Stroke::NONE));
+    ui.painter()
+        .add(egui::Shape::convex_polygon(lower, glyph, egui::Stroke::NONE));
 }
 
 /// A button's label on one line. egui lays right-to-left text out in logical

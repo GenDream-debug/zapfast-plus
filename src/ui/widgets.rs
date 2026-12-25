@@ -659,7 +659,7 @@ pub fn menu_item_focusable(
     // A disabled row still takes the click, so it does not reach a widget
     // under the menu; `Sense::CLICK` is not focusable, so Tab skips it.
     let (rect, response) = ui.allocate_exact_size(
-        vec2(width, 28.0),
+        vec2(width, 30.0),
         if focusable {
             Sense::click()
         } else {
@@ -680,7 +680,7 @@ pub fn menu_item_focusable(
     if ui.is_rect_visible(rect) {
         if response.hovered() && enabled {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), palette.surface_hover);
+                .rect_filled(rect, CornerRadius::same(8), palette.surface_hover);
         }
         let color = if enabled { palette.text } else { palette.dim };
         let mut x = rect.left() + 10.0;

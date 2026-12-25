@@ -2800,6 +2800,7 @@ pub fn show_statuses(app: &mut App, ui: &mut egui::Ui) {
                             .status_story_started
                             .get_or_insert_with(std::time::Instant::now);
                         if app.gb.status_story_paused
+                            || app.window_minimized
                             || reply_focused
                             || (is_own && app.gb.status_viewers_open)
                         {

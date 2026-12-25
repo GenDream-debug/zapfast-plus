@@ -692,6 +692,12 @@ pub struct App {
     pub motion_playing: Option<(ChatId, String)>,
     /// Sticker currently shown large.
     pub sticker_view: Option<crate::image_preview::StickerPreview>,
+    /// Active key owning enlarged sticker preview audio playback.
+    pub sticker_preview_audio_key: Option<String>,
+    /// Path of the companion audio clip for the active enlarged sticker preview.
+    pub sticker_preview_audio_path: Option<PathBuf>,
+    /// Whether enlarged sticker preview audio is muted.
+    pub sticker_preview_muted: bool,
     /// Photos and playable videos of the open chat, oldest first, as the viewer
     /// album lists them. Loaded when the viewer opens.
     pub viewer_media: Vec<crate::model::MediaItem>,
@@ -869,6 +875,7 @@ pub struct App {
     pub focus_settings_search: bool,
     pub quit_requested: bool,
     pub window_focused: bool,
+    pub window_minimized: bool,
     /// A notification went out this frame: highlight the taskbar entry of a
     /// window that is open but not focused.
     wants_attention: bool,
@@ -1769,6 +1776,9 @@ impl App {
             image_preview: None,
             motion_playing: None,
             sticker_view: None,
+            sticker_preview_audio_key: None,
+            sticker_preview_audio_path: None,
+            sticker_preview_muted: false,
             viewer_media: Vec::new(),
             viewer_media_chat: None,
             viewer_media_state: HashMap::new(),
@@ -1851,6 +1861,7 @@ impl App {
             focus_settings_search: false,
             quit_requested: false,
             window_focused: false,
+            window_minimized: false,
             wants_attention: false,
             call: None,
             call_account: None,
@@ -9355,7 +9366,31 @@ impl App {
             }
             Action::PreviewSticker(path) => {
                 if path.is_file() {
-                    self.sticker_view = Some(crate::image_preview::StickerPreview::new(path));
+                    let msg_audio = self.open_chat.as_ref().and_then(|chat_id| {
+                        self.conversations.get(chat_id)?.messages.iter().find_map(|m| {
+                            match &m.content {
+                                Content::Sticker { media, audio: Some(sa), .. }
+                                    if media.path.as_deref() == Some(path.as_path()) =>
+                                {
+                                    sa.path.clone()
+                                }
+                                _ => None,
+                            }
+                        })
+                    });
+                    let sidecar = msg_audio.or_else(|| {
+                        let bytes = crate::archive::once::read(&path).ok()?;
+                        let saved = self.dirs.state.join("stickers/saved");
+                        let made = self.dirs.state.join("stickers/made");
+                        crate::backend::sticker_maker::find_audio_sidecar(
+                            &path,
+                            &bytes,
+                            &saved,
+                            &made,
+                        )
+                    });
+                    self.sticker_view =
+                        Some(crate::image_preview::StickerPreview::new(path).with_audio(sidecar));
                     self.dialog = None;
                     self.picker = None;
                     // As for the image preview: the composer must not take
@@ -9375,7 +9410,43 @@ impl App {
             }
             Action::CloseStickerPreview => {
                 self.sticker_view = None;
+                self.stop_sticker_preview_audio();
                 self.refocus_composer(ctx);
+            }
+            Action::PlayStickerPreviewAudio { key, path, replay } => {
+                self.sticker_preview_audio_key = Some(key);
+                self.sticker_preview_audio_path = Some(path.clone());
+                if !self.sticker_preview_muted {
+                    self.play_sticker_preview_audio(path, replay);
+                }
+            }
+            Action::ToggleStickerPreviewAudio { path } => {
+                self.sticker_preview_audio_path = Some(path.clone());
+                self.play_sticker_audio(
+                    crate::image_preview::STICKER_PREVIEW_AUDIO_ID.to_owned(),
+                    path,
+                );
+            }
+            Action::StopStickerPreviewAudio => {
+                if self
+                    .player
+                    .is_active_for(crate::image_preview::STICKER_PREVIEW_AUDIO_ID)
+                {
+                    self.player.stop();
+                }
+            }
+            Action::ToggleStickerPreviewMute => {
+                self.sticker_preview_muted = !self.sticker_preview_muted;
+                if self.sticker_preview_muted {
+                    if self
+                        .player
+                        .is_active_for(crate::image_preview::STICKER_PREVIEW_AUDIO_ID)
+                    {
+                        self.player.stop();
+                    }
+                } else if let Some(path) = self.sticker_preview_audio_path.clone() {
+                    self.play_sticker_preview_audio(path, true);
+                }
             }
             Action::ViewImage { message, card } => {
                 if self.image_preview.is_none() {
@@ -14261,10 +14332,44 @@ impl App {
         self.player.set_speed(self.voice_speed_in(chat.as_deref()));
     }
 
+    /// Plays or replays the enlarged sticker preview's audio at natural 1x speed.
+    fn play_sticker_preview_audio(&mut self, path: PathBuf, replay: bool) {
+        self.video.stop();
+        self.voice_wanted = None;
+        self.sticker_audio_wanted = None;
+        self.voice_chat = None;
+        self.voice_clip_chat = None;
+        self.player.set_speed(1.0);
+        let id = crate::image_preview::STICKER_PREVIEW_AUDIO_ID;
+        let result = if replay {
+            self.player.play_from_start(id, &path)
+        } else {
+            self.player.toggle(id, &path)
+        };
+        if let Err(error) = result {
+            self.toast_error(error);
+        }
+    }
+
+    /// Stops enlarged sticker preview audio and clears its ownership state.
+    pub(crate) fn stop_sticker_preview_audio(&mut self) {
+        self.sticker_preview_audio_key = None;
+        self.sticker_preview_audio_path = None;
+        if self
+            .player
+            .is_active_for(crate::image_preview::STICKER_PREVIEW_AUDIO_ID)
+        {
+            self.player.stop();
+        }
+    }
+
     /// The clip in the player and its chat, while that chat is not the one
     /// on screen, whose bubble has the controls.
     pub fn voice_elsewhere(&self) -> Option<(ChatId, String)> {
         let message = self.player.current()?;
+        if message == crate::image_preview::STICKER_PREVIEW_AUDIO_ID {
+            return None;
+        }
         let chat = self.voice_clip_chat.as_ref()?;
         let on_screen =
             self.chat_view() && self.current_chat().is_some_and(|open| open.id == *chat);
@@ -14704,9 +14809,12 @@ impl App {
         }
         let _cursor_style = crate::motion::idle_text_cursor(ui, user_input);
         let locked = self.app_lock.is_locked();
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        self.window_minimized = minimized;
         // Behind the lock screen nobody is reading; unlocking counts as
         // coming back to the window.
-        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true)) && !locked;
+        let focused =
+            ctx.input(|input| input.viewport().focused.unwrap_or(true)) && !locked && !minimized;
         let regained_focus = focused && !self.window_focused;
         // Mark messages received while hidden as read on window return.
         if regained_focus
@@ -14741,6 +14849,14 @@ impl App {
         }
         crate::ui::show(self, ui);
         self.apply_actions(ctx);
+        // Stop enlarged sticker preview audio cleanly whenever no sticker
+        // preview (modal or chat/picker right-click popup) was drawn this frame.
+        let preview_drawn = ctx
+            .data(|data| data.get_temp::<bool>(crate::ui::image_preview::sticker_preview_drawn_id()))
+            .unwrap_or(false);
+        if !preview_drawn && self.sticker_preview_audio_key.is_some() {
+            self.stop_sticker_preview_audio();
+        }
         // After the view and its actions, so a change this frame starts the
         // pause from now. Nobody types behind the lock screen.
         if !locked && let Some(wait) = self.watch_link_preview(ctx.input(|input| input.time)) {
@@ -14751,11 +14867,12 @@ impl App {
         self.theme_transition.paint(ctx);
         // Release the image caches of everything that scrolled away.
         crate::image_cache::sweep(ctx);
-        // Only fading info toasts animate. Errors wait for the reader.
-        if self
-            .toasts
-            .iter()
-            .any(|toast| toast.kind == ToastKind::Info)
+        // Only fading info toasts animate, and never while minimized.
+        if !minimized
+            && self
+                .toasts
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Info)
         {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -15945,8 +16062,19 @@ impl App {
         }
 
         // 1. Dispatch due scheduled messages strictly on their owning account.
+        let mut next_gb_wake_secs: Option<u64> = None;
         if !self.settings.gb.scheduled_messages.is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            if let Some(earliest) = self
+                .settings
+                .gb
+                .scheduled_messages
+                .iter()
+                .map(|m| m.send_at)
+                .min()
+            {
+                let wait = earliest.saturating_sub(now).clamp(1, 60) as u64;
+                next_gb_wake_secs = Some(next_gb_wake_secs.map_or(wait, |w| w.min(wait)));
+            }
             let account_count = self.accounts.len();
             let find_owner = |owner: Option<&crate::model::AccountId>| -> Option<usize> {
                 match owner {
@@ -15994,7 +16122,17 @@ impl App {
 
         // 2. Fire due message reminders scoped to their owning account.
         if !self.settings.gb.reminders.is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            if let Some(earliest) = self
+                .settings
+                .gb
+                .reminders
+                .iter()
+                .map(|r| r.remind_at)
+                .min()
+            {
+                let wait = earliest.saturating_sub(now).clamp(1, 60) as u64;
+                next_gb_wake_secs = Some(next_gb_wake_secs.map_or(wait, |w| w.min(wait)));
+            }
             let account_count = self.accounts.len();
             let find_owner = |owner: Option<&crate::model::AccountId>| -> Option<usize> {
                 match owner {
@@ -16074,6 +16212,9 @@ impl App {
                 }
                 self.gb.active_reminders.push(rem);
             }
+        }
+        if let Some(wait) = next_gb_wake_secs {
+            ctx.request_repaint_after(Duration::from_secs(wait));
         }
     }
 }

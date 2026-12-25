@@ -6153,7 +6153,9 @@ fn bubble_frame(
             }
             if view
                 .gb_revoked_preserved
-                .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())))
+                .is_some_and(|set| {
+                    !set.is_empty() && set.contains(&(view.chat.id.clone(), message.id.clone()))
+                })
             {
                 theme::text(
                     ui,
@@ -6164,6 +6166,7 @@ fn bubble_frame(
             }
             if let Some(tr) = view
                 .gb_translations
+                .filter(|map| !map.is_empty())
                 .and_then(|map| map.get(&(view.chat.id.clone(), message.id.clone())))
             {
                 ui.add_space(2.0);
@@ -6420,6 +6423,20 @@ fn bubble_frame(
     } else {
         None
     };
+    let sticker_preview_target = match &menu_target.content {
+        Content::Sticker {
+            media,
+            animated,
+            audio,
+        } => media.path.as_ref().map(|path| (path.clone(), *animated, audio.clone())),
+        _ => None,
+    };
+    let preview_col_w = 224.0;
+    let popup_width = if sticker_preview_target.is_some() {
+        preview_col_w + 13.0 + width
+    } else {
+        width
+    };
     // egui gives a popup's background a focusable sense, a nameless Tab
     // stop; it only needs the clicks.
     let popup = egui::Popup::menu(&bubble)
@@ -6430,7 +6447,7 @@ fn bubble_frame(
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         })
-        .width(width)
+        .width(popup_width)
         .frame(widgets::menu_frame(&palette));
     let popup = if reacting {
         // Keep the menu next to the picker, anchored to this message rather
@@ -6442,7 +6459,7 @@ fn bubble_frame(
             .unwrap_or(bubble.rect);
         let x = menu.left().clamp(
             screen.left() + 8.0,
-            (screen.right() - width - 468.0).max(screen.left() + 8.0),
+            (screen.right() - popup_width - 468.0).max(screen.left() + 8.0),
         );
         popup.at_position(pos2(x, menu.top()))
     } else if at_message {
@@ -6451,7 +6468,70 @@ fn bubble_frame(
         popup.at_pointer_fixed()
     };
     let menu = popup.show(|ui| {
-        context_menu(ui, view, menu_target, MenuOrigin::Chat, actions);
+        if let Some((path, animated, audio)) = &sticker_preview_target {
+            let preview_key = format!("chat:{}:{}", view.chat.id, menu_target.id);
+            let is_lottie = path.extension().is_some_and(|e| e == "was");
+            let moves = *animated || crate::ui::picker::moves(ui.ctx(), path);
+            let mut audio_downloading = false;
+            let local_audio = if let Some(sa) = audio {
+                if sa.path.is_none() && matches!(sa.state, MediaState::Downloading) {
+                    audio_downloading = true;
+                } else if sa.path.is_none() && matches!(sa.state, MediaState::Idle) && view.connected {
+                    actions.push(Action::DownloadStickerAudio {
+                        chat: view.chat.id.clone(),
+                        message: menu_target.id.clone(),
+                        play: false,
+                    });
+                    audio_downloading = true;
+                }
+                sa.path.clone()
+            } else if !is_lottie {
+                crate::ui::picker::sidecar_audio(ui.ctx(), path)
+            } else {
+                None
+            };
+            let mut close_popup = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.allocate_ui_with_layout(
+                    vec2(preview_col_w, 0.0),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.set_width(preview_col_w);
+                        close_popup = super::image_preview::paint_sticker_preview_panel(
+                            ui,
+                            super::image_preview::StickerPreviewPanel {
+                                path,
+                                animated: moves,
+                                audio_path: local_audio.as_deref(),
+                                audio_downloading,
+                                key: &preview_key,
+                                side: 212.0,
+                                player: view.player,
+                                palette: &palette,
+                                locale: view.locale,
+                            },
+                            actions,
+                        );
+                    },
+                );
+                let (sep, _) = ui.allocate_exact_size(vec2(1.0, 212.0), Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, palette.hairline());
+                ui.allocate_ui_with_layout(
+                    vec2(width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        context_menu(ui, view, menu_target, MenuOrigin::Chat, actions);
+                    },
+                );
+            });
+            if close_popup {
+                ui.close();
+            }
+        } else {
+            context_menu(ui, view, menu_target, MenuOrigin::Chat, actions);
+        }
     });
     if let Some(menu) = &menu {
         ui.ctx()
@@ -6536,51 +6616,70 @@ fn bubble_frame(
 const CARD_WIDTH: f32 = 320.0;
 /// Minimum width of a revealed view-once photo/video card so the badge bar,
 /// duration pill, and timestamp/ticks never crowd each other.
-const VIEW_ONCE_MIN_WIDTH: f32 = 216.0;
+const VIEW_ONCE_MIN_WIDTH: f32 = 204.0;
 const CAROUSEL_CARD_WIDTH: f32 = 280.0;
 /// Location cards: a map preview across the top, then the details.
 const LOCATION_CARD_WIDTH: f32 = 300.0;
 const CAROUSEL_GAP: f32 = 8.0;
 
-/// Exact width of a revealed view-once photo or video media card. Returning
-/// this before the `quoted.is_some()` check locks the bubble, quoted reply,
-/// badge bar, media frame, and caption to the media width with zero dead space.
-fn revealed_view_once_media_width(
+/// Single source-of-truth size for a revealed view-once photo or video media
+/// card. Returning this before the `quoted.is_some()` check locks the bubble,
+/// quoted reply, badge bar, media frame, and caption to the exact media width
+/// with zero dead space. Never applies recursive height shrinkage.
+fn revealed_view_once_media_size(
     ui: &egui::Ui,
     view: &View<'_>,
     message: &Message,
     cap: f32,
-) -> Option<f32> {
+) -> Option<Vec2> {
     if !is_view_once_revealed(view, message) {
         return None;
     }
-    let limit = cap.min(PICTURE_WIDTH);
-    let fitted = match &message.content {
+    let (iw, ih) = match &message.content {
         Content::Image { media, .. } if media.view_once => {
             if let Some(path) = &media.path
                 && let Some(drawn) = ui
                     .ctx()
                     .data(|data| data.get_temp::<Vec2>(egui::Id::new(("picture-pixels", path))))
+                && drawn.x > 0.0
+                && drawn.y > 0.0
             {
-                fit_picture(drawn.x, drawn.y, limit, PICTURE_HEIGHT).x
+                (drawn.x, drawn.y)
             } else {
-                frame_size(media, None, limit, PICTURE_HEIGHT).x
+                match (media.width, media.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32, h as f32),
+                    _ => (4.0, 3.0),
+                }
             }
         }
         Content::Video {
             media, note: false, ..
         } if media.view_once && (message.thumbnail.is_some() || media.path.is_some()) => {
-            frame_size(media, Some((1280, 720)), limit, PICTURE_HEIGHT.min(limit * 1.3)).x
+            match (media.width, media.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32, h as f32),
+                _ => (1280.0, 720.0),
+            }
         }
         _ => return None,
     };
-    Some(fitted.max(VIEW_ONCE_MIN_WIDTH.min(cap)).min(cap))
+    let limit = cap.min(PICTURE_WIDTH).max(1.0);
+    let max_h = PICTURE_HEIGHT;
+    let fitted = fit_picture(iw, ih, limit, max_h);
+    let min_w = VIEW_ONCE_MIN_WIDTH.min(cap).min(limit);
+    let size = if fitted.x < min_w {
+        let w = min_w;
+        let h = (w * (ih / iw)).clamp(120.0, max_h);
+        vec2(w, h)
+    } else {
+        vec2(fitted.x.min(limit), fitted.y.min(max_h))
+    };
+    Some(size)
 }
 
 /// Returns the shared card width, bounded by [`CARD_WIDTH`] and `cap`.
 fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) -> Option<f32> {
-    if let Some(vo_width) = revealed_view_once_media_width(ui, view, message, cap) {
-        return Some(vo_width);
+    if let Some(vo_size) = revealed_view_once_media_size(ui, view, message, cap) {
+        return Some(vo_size.x);
     }
     if matches!(
         message.content,
@@ -6809,6 +6908,13 @@ fn quote_block(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() {
+        ui.painter().rect_filled(
+            response.rect,
+            CornerRadius::same(QUOTE_RADIUS),
+            palette.text.gamma_multiply(0.05),
+        );
+    }
     if response.clicked() {
         actions.push(quote_jump_action(quoted));
     }
@@ -7139,8 +7245,9 @@ fn picture_radius(palette: &Palette, message: &Message) -> f32 {
 }
 
 /// Space between a picture's edges and the time drawn over it: the scrim
-/// around the time keeps a few points clear of the rounded corner.
-const OVER_PICTURE_INSET: Vec2 = vec2(10.0, 6.0);
+/// around the time keeps a few points clear of the rounded corner and aligns
+/// level with the bottom-left video duration chip.
+const OVER_PICTURE_INSET: Vec2 = vec2(8.0, 8.0);
 
 /// Paints the time and ticks over the bottom corner of a picture without a
 /// caption, in white on a soft dark scrim so they read on any picture.
@@ -7169,17 +7276,22 @@ fn footer_over_picture(
         + failed.as_ref().map_or(0.0, |galley| galley.size().x + 6.0)
         + tick_width
         + marks;
+    let pill_h = 20.0;
     let row = Rect::from_min_max(
         pos2(
-            picture.right() - OVER_PICTURE_INSET.x - width,
-            picture.bottom() - OVER_PICTURE_INSET.y - 15.0,
+            picture.right() - OVER_PICTURE_INSET.x - width - 6.0,
+            picture.bottom() - OVER_PICTURE_INSET.y - pill_h,
         ),
-        picture.right_bottom() - OVER_PICTURE_INSET,
+        picture.right_bottom() - OVER_PICTURE_INSET - vec2(6.0, 0.0),
     );
     if ui.is_rect_visible(picture) {
-        let scrim = row.expand2(vec2(6.0, 2.0)).intersect(picture);
+        let scrim = Rect::from_min_max(
+            pos2(row.left() - 6.0, row.top()),
+            pos2(row.right() + 6.0, row.bottom()),
+        )
+        .intersect(picture);
         ui.painter()
-            .rect_filled(scrim, scrim.height() / 2.0, Color32::from_black_alpha(110));
+            .rect_filled(scrim, scrim.height() / 2.0, Color32::from_black_alpha(128));
     }
     let mut x = row.right();
     if message.from_me {
@@ -8986,43 +9098,11 @@ fn content(
             } else if view.gb_hide_media {
                 hidden_media_rehide_bar(ui, view, message, actions);
             }
-            let drawn = if media.view_once {
-                let stage_id = ui.id().with(("vo-img-stage", &message.id));
-                let est = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<Vec2>(stage_id))
-                    .unwrap_or_else(|| {
-                        frame_size(media, None, width.min(PICTURE_WIDTH), PICTURE_HEIGHT)
-                    });
-                let stage_w = width.max(est.x);
-                let stage_h = est.y;
-                if est.x + 1.0 < stage_w {
-                    let (stage, _) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
-                    if ui.is_rect_visible(stage) {
-                        ui.painter().rect_filled(
-                            stage,
-                            6.0,
-                            view.palette.window.gamma_multiply(0.35),
-                        );
-                    }
-                    let offset_x = ((stage_w - est.x) * 0.5).max(0.0);
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_min_size(stage.min + vec2(offset_x, 0.0), est)),
-                    );
-                    let inner = picture(&mut child, view, message, media, width, None, actions);
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(stage_id, inner.size()));
-                    Rect::from_min_size(stage.min, vec2(stage_w, inner.height().max(stage_h)))
-                } else {
-                    let inner = picture(ui, view, message, media, width, None, actions);
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(stage_id, inner.size()));
-                    inner
-                }
-            } else {
-                picture(ui, view, message, media, width, None, actions)
-            };
+            let exact_size = media
+                .view_once
+                .then(|| revealed_view_once_media_size(ui, view, message, width))
+                .flatten();
+            let drawn = picture_with_size(ui, view, message, media, width, None, exact_size, actions);
             if let Some(motion) = motion {
                 motion_clip(ui, view, message, motion, drawn, actions);
             }
@@ -9146,36 +9226,11 @@ fn content(
             let (drawn, drawn_rect) = if *note {
                 let w = video_note(ui, view, message, media, *seconds, actions);
                 (w, None)
-            } else if vo_video_frame {
-                let limit = width.min(PICTURE_WIDTH);
-                let est =
-                    frame_size(media, Some((1280, 720)), limit, PICTURE_HEIGHT.min(limit * 1.3));
-                let stage_w = width.max(est.x);
-                let stage_h = est.y;
-                if est.x + 1.0 < stage_w {
-                    let (stage, _) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
-                    if ui.is_rect_visible(stage) {
-                        ui.painter().rect_filled(
-                            stage,
-                            6.0,
-                            view.palette.window.gamma_multiply(0.35),
-                        );
-                    }
-                    let offset_x = ((stage_w - est.x) * 0.5).max(0.0);
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_min_size(stage.min + vec2(offset_x, 0.0), est)),
-                    );
-                    let _ = video(&mut child, view, message, media, *seconds, *gif, est.x, actions);
-                    (stage_w, Some(stage))
-                } else {
-                    let top = ui.cursor().min;
-                    let w = video(ui, view, message, media, *seconds, *gif, width, actions);
-                    (w, Some(Rect::from_min_size(top, vec2(w, est.y))))
-                }
             } else {
-                let w = video(ui, view, message, media, *seconds, *gif, width, actions);
-                (w, None)
+                let exact_size = vo_video_frame
+                    .then(|| revealed_view_once_media_size(ui, view, message, width))
+                    .flatten();
+                video(ui, view, message, media, *seconds, *gif, width, exact_size, actions)
             };
             match caption {
                 Some(caption) => {
@@ -11256,7 +11311,7 @@ fn sticker_should_animate(view_animate: bool, _has_sticker_audio: bool, _hovered
     view_animate
 }
 
-/// Draws an image or sticker, using its preview until downloaded. Returns its width.
+/// Draws an image or sticker, using its preview until downloaded. Returns its rect.
 fn picture(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -11264,6 +11319,20 @@ fn picture(
     media: &Media,
     width: f32,
     sticker: Option<bool>,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    picture_with_size(ui, view, message, media, width, sticker, None, actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picture_with_size(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    media: &Media,
+    width: f32,
+    sticker: Option<bool>,
+    exact_size: Option<Vec2>,
     actions: &mut Vec<Action>,
 ) -> Rect {
     let palette = view.palette;
@@ -11345,7 +11414,8 @@ fn picture(
         };
         let pixels_id = egui::Id::new(("picture-pixels", path));
         let drawn = ui.ctx().data(|data| data.get_temp::<Vec2>(pixels_id));
-        let reserved = drawn.map_or_else(|| frame_size(media, None, max_width, max_height), fit);
+        let reserved = exact_size
+            .unwrap_or_else(|| drawn.map_or_else(|| frame_size(media, None, max_width, max_height), fit));
         let position = ui.next_widget_position();
         if !ui.is_rect_visible(Rect::from_min_size(position, reserved)) {
             return ui.allocate_exact_size(reserved, Sense::hover()).0;
@@ -11357,7 +11427,12 @@ fn picture(
                     ui.ctx()
                         .data_mut(|data| data.insert_temp(pixels_id, texture.size));
                 }
-                let size = fit(texture.size);
+                let size = exact_size.unwrap_or_else(|| fit(texture.size));
+                let image = if exact_size.is_some() {
+                    image.uv(cover_uv(texture.size, size))
+                } else {
+                    image
+                };
                 let response = ui.add(
                     image
                         .fit_to_exact_size(size)
@@ -11443,7 +11518,7 @@ fn picture(
             }
         };
     }
-    let size = frame_size(media, None, max_width, max_height);
+    let size = exact_size.unwrap_or_else(|| frame_size(media, None, max_width, max_height));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let thumbnail = message
@@ -11872,6 +11947,8 @@ fn auto_download_allowed(
 
 /// Draws a video. GIFs play in place; other videos play in the bubble once
 /// clicked, downloading first when needed, with controls along the bottom.
+/// Returns `(drawn_width, media_rect)` where `media_rect` is `Some(rect)` for
+/// a rendered video frame and `None` for fallback file rows.
 #[allow(clippy::too_many_arguments)]
 fn video(
     ui: &mut egui::Ui,
@@ -11881,8 +11958,9 @@ fn video(
     seconds: Option<u32>,
     gif: bool,
     width: f32,
+    exact_size: Option<Vec2>,
     actions: &mut Vec<Action>,
-) -> f32 {
+) -> (f32, Option<Rect>) {
     use crate::video::State;
     let palette = view.palette;
     // A video sent before ZapFast made thumbnails has none; its file is
@@ -11906,17 +11984,19 @@ fn video(
             width,
             actions,
         );
-        return width;
+        return (width, None);
     }
-    let limit = width.min(PICTURE_WIDTH);
-    // Without its size, a widescreen frame that fills the bubble: the hint is
-    // in pixels, so a bare 16 by 9 would shrink it to the narrowest picture.
-    let size = frame_size(
-        media,
-        Some((1280, 720)),
-        limit,
-        PICTURE_HEIGHT.min(limit * 1.3),
-    );
+    let size = exact_size.unwrap_or_else(|| {
+        let limit = width.min(PICTURE_WIDTH);
+        // Without its size, a widescreen frame that fills the bubble: the hint is
+        // in pixels, so a bare 16 by 9 would shrink it to the narrowest picture.
+        frame_size(
+            media,
+            Some((1280, 720)),
+            limit,
+            PICTURE_HEIGHT.min(limit * 1.3),
+        )
+    });
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let playing = match (&media.path, gif) {
         (Some(path), true) => Some(animation::frame(
@@ -11929,12 +12009,12 @@ fn video(
     };
     if let Some(animation::Frame::Ready(texture)) = &playing {
         if ui.is_rect_visible(rect) {
-            ui.painter().image(
-                texture.id(),
-                rect,
-                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            let uv = if exact_size.is_some() {
+                cover_uv(texture.size_vec2(), rect.size())
+            } else {
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0))
+            };
+            paint_texture(ui, rect, texture.id(), uv, 6.0);
         }
         if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -11943,7 +12023,7 @@ fn video(
         {
             actions.push(expand_video_action(&message.id, path));
         }
-        return size.x;
+        return (size.x, Some(rect));
     }
     let status = media
         .path
@@ -11956,36 +12036,65 @@ fn video(
         }
         match status.as_ref().and_then(|status| status.frame.as_ref()) {
             Some(frame) => {
-                ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
-                paint_texture(
-                    ui,
-                    fit_within(frame.size_vec2(), rect),
-                    frame.id(),
-                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    6.0,
-                );
+                if exact_size.is_some() {
+                    paint_texture(
+                        ui,
+                        rect,
+                        frame.id(),
+                        cover_uv(frame.size_vec2(), rect.size()),
+                        6.0,
+                    );
+                } else {
+                    ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
+                    paint_texture(
+                        ui,
+                        fit_within(frame.size_vec2(), rect),
+                        frame.id(),
+                        Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        6.0,
+                    );
+                }
             }
             None => match (thumbnail, &media.path) {
                 (Some(thumbnail), _) => {
                     // Registering the poster decodes it, so it waits for the row to show.
                     let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, thumbnail);
-                    egui::Image::new(uri)
-                        .fit_to_exact_size(size)
+                    let mut img = egui::Image::new(uri);
+                    if exact_size.is_some()
+                        && let Some((w, h)) = media.width.zip(media.height)
+                        && w > 0
+                        && h > 0
+                    {
+                        img = img.uv(cover_uv(vec2(w as f32, h as f32), size));
+                    }
+                    img.fit_to_exact_size(size)
                         .corner_radius(6.0)
                         .paint_at(ui, rect);
                 }
                 (None, Some(path)) => {
-                    ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
                     if let animation::Frame::Ready(texture) =
                         animation::frame(ui, path, rect, false)
                     {
-                        paint_texture(
-                            ui,
-                            fit_within(texture.size_vec2(), rect),
-                            texture.id(),
-                            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                            6.0,
-                        );
+                        if exact_size.is_some() {
+                            paint_texture(
+                                ui,
+                                rect,
+                                texture.id(),
+                                cover_uv(texture.size_vec2(), rect.size()),
+                                6.0,
+                            );
+                        } else {
+                            ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
+                            paint_texture(
+                                ui,
+                                fit_within(texture.size_vec2(), rect),
+                                texture.id(),
+                                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                6.0,
+                            );
+                        }
+                    } else {
+                        ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
                     }
                 }
                 (None, None) => {}
@@ -12061,20 +12170,27 @@ fn video(
                 if !label.is_empty() {
                     let galley = ui.painter().layout_no_wrap(
                         label.join(" · "),
-                        theme::medium(11.5),
+                        theme::medium(11.0),
                         Color32::WHITE,
                     );
+                    let pill_h = 20.0;
                     let chip = Rect::from_min_size(
-                        pos2(rect.left() + 8.0, rect.bottom() - galley.size().y - 14.0),
-                        galley.size() + vec2(12.0, 6.0),
+                        pos2(
+                            rect.left() + OVER_PICTURE_INSET.x,
+                            rect.bottom() - OVER_PICTURE_INSET.y - pill_h,
+                        ),
+                        vec2(galley.size().x + 12.0, pill_h),
                     );
                     ui.painter().rect_filled(
                         chip,
                         chip.height() / 2.0,
-                        Color32::from_black_alpha(140),
+                        Color32::from_black_alpha(128),
                     );
-                    ui.painter()
-                        .galley(chip.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+                    ui.painter().galley(
+                        pos2(chip.left() + 6.0, chip.center().y - galley.size().y / 2.0),
+                        galley,
+                        Color32::WHITE,
+                    );
                 }
             }
         }
@@ -12109,7 +12225,7 @@ fn video(
     {
         actions.push(expand_video_action(&message.id, path));
     }
-    size.x
+    (size.x, Some(rect))
 }
 
 /// What "Fill the window" does: the video covers the window, starting it
@@ -12577,6 +12693,28 @@ fn fit_within(size: Vec2, rect: Rect) -> Rect {
     Rect::from_center_size(rect.center(), size * scale)
 }
 
+/// Center-cropped UVs so a texture of size `source` fills `target` completely
+/// without distortion or dark letterbox/pillarbox bars.
+fn cover_uv(source: Vec2, target: Vec2) -> Rect {
+    if source.x <= 0.0 || source.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
+        return Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    }
+    let src_aspect = source.x / source.y;
+    let dst_aspect = target.x / target.y;
+    if (src_aspect - dst_aspect).abs() < 0.005 {
+        return Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    }
+    if src_aspect > dst_aspect {
+        let keep = (dst_aspect / src_aspect).clamp(0.0, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+    } else {
+        let keep = (src_aspect / dst_aspect).clamp(0.0, 1.0);
+        let pad = (1.0 - keep) * 0.5;
+        Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attachment(
     ui: &mut egui::Ui,
@@ -12701,14 +12839,14 @@ fn is_strict_view_once(view: &View<'_>, message: &Message) -> bool {
 
 fn is_view_once_revealed(view: &View<'_>, message: &Message) -> bool {
     if is_strict_view_once(view, message) {
-        return view
-            .gb_revealed_view_once
-            .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())));
+        return view.gb_revealed_view_once.is_some_and(|set| {
+            !set.is_empty() && set.contains(&(view.chat.id.clone(), message.id.clone()))
+        });
     }
     !view.gb_view_once_reveal_on_click
-        || view
-            .gb_revealed_view_once
-            .is_some_and(|set| set.contains(&(view.chat.id.clone(), message.id.clone())))
+        || view.gb_revealed_view_once.is_some_and(|set| {
+            !set.is_empty() && set.contains(&(view.chat.id.clone(), message.id.clone()))
+        })
 }
 
 fn view_once_badge_bar(
@@ -12723,15 +12861,15 @@ fn view_once_badge_bar(
     let strict = is_strict_view_once(view, message);
     let bar_w = width.max(120.0);
     ui.allocate_ui_with_layout(
-        vec2(bar_w, 24.0),
+        vec2(bar_w, 22.0),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(bar_w);
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             Frame::new()
                 .fill(palette.accent.gamma_multiply(0.16))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(7, 2))
+                .inner_margin(Margin::symmetric(6, 2))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     theme::icon(ui, Icon::ViewOnce, 12.0, palette.accent);
@@ -12889,9 +13027,10 @@ fn view_once_masked_card(
 /// Whether per-chat media visibility is currently hiding `message` in `view.chat`.
 fn is_chat_media_hidden(view: &View<'_>, message: &Message) -> bool {
     view.gb_hide_media
-        && !view
-            .gb_revealed_media
-            .contains(&(view.chat.id.clone(), message.id.clone()))
+        && (view.gb_revealed_media.is_empty()
+            || !view
+                .gb_revealed_media
+                .contains(&(view.chat.id.clone(), message.id.clone())))
 }
 
 /// Tiny eye-off re-hide bar rendered above a revealed media bubble when per-chat
@@ -15226,13 +15365,15 @@ mod reaction_tests {
             };
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 // Portrait view-once photo with long quote locks to media width (<= 220px for 1:2 portrait), NOT 320px CARD_WIDTH.
-                let portrait = settled_width(ui, view, &msg, 400.0).expect("settled width");
+                let portrait = revealed_view_once_media_size(ui, view, &msg, 400.0).expect("vo size");
+                let portrait_w = settled_width(ui, view, &msg, 400.0).expect("settled width");
+                assert_eq!(portrait.x, portrait_w);
                 assert!(
-                    portrait <= VIEW_ONCE_MIN_WIDTH + 10.0,
-                    "portrait view-once should stay tight around media width, got {portrait}"
+                    portrait_w <= VIEW_ONCE_MIN_WIDTH + 16.0,
+                    "portrait view-once should stay tight around media width, got {portrait_w}"
                 );
                 assert!(
-                    portrait < CARD_WIDTH,
+                    portrait_w < CARD_WIDTH,
                     "quoted reply must not stretch portrait view-once to CARD_WIDTH ({CARD_WIDTH})"
                 );
                 // Landscape view-once photo fills up to PICTURE_WIDTH (320px).
@@ -15242,6 +15383,45 @@ mod reaction_tests {
                 }
                 let landscape = settled_width(ui, view, &msg, 400.0).expect("settled width");
                 assert_eq!(landscape, PICTURE_WIDTH);
+                // Portrait view-once video matches single source-of-truth size (no recursive shrinkage).
+                let vo_video = Message {
+                    content: Content::Video {
+                        caption: None,
+                        media: crate::model::Media {
+                            view_once: true,
+                            album: None,
+                            mime: "video/mp4".into(),
+                            size: 12345,
+                            width: Some(720),
+                            height: Some(1280),
+                            path: None,
+                            state: crate::model::MediaState::Idle,
+                        },
+                        seconds: Some(8),
+                        gif: false,
+                        note: false,
+                    },
+                    thumbnail: Some(vec![0u8; 8]),
+                    ..msg.clone()
+                };
+                let vid_size =
+                    revealed_view_once_media_size(ui, view, &vo_video, 400.0).expect("vo video");
+                assert_eq!(
+                    settled_width(ui, view, &vo_video, 400.0),
+                    Some(vid_size.x),
+                    "settled width must equal video frame width"
+                );
+                assert!(vid_size.x >= VIEW_ONCE_MIN_WIDTH && vid_size.y <= PICTURE_HEIGHT);
+                // Outgoing view-once video without quote also wraps tightly.
+                let mut outgoing_video = vo_video.clone();
+                outgoing_video.from_me = true;
+                outgoing_video.quoted = None;
+                let out_size =
+                    revealed_view_once_media_size(ui, view, &outgoing_video, 400.0).expect("out");
+                assert_eq!(out_size, vid_size);
+                // cover_uv always stays inside [0, 1].
+                let uv = cover_uv(vec2(720.0, 1280.0), vec2(204.0, 362.0));
+                assert!(uv.left() >= 0.0 && uv.right() <= 1.0 && uv.top() >= 0.0 && uv.bottom() <= 1.0);
             });
             output.textures_delta.clear();
         });

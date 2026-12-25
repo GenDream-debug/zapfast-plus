@@ -1386,10 +1386,17 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
         .filter(|pack| pack.local)
         .cloned()
         .collect();
+    let saved_dir = app.dirs.state.join("stickers/saved");
+    let made_dir = app.dirs.state.join("stickers/made");
+    let mut preview_actions = Vec::new();
     let grid = GridContext {
         locale,
-        animate: app.window_focused,
+        animate: app.window_focused && !app.window_minimized,
         local: &local,
+        player: &app.player,
+        saved_dir: &saved_dir,
+        made_dir: &made_dir,
+        actions: std::cell::RefCell::new(&mut preview_actions),
     };
     let mut choices = StickerChoices::default();
     let mut delete_pack = None;
@@ -1547,6 +1554,8 @@ fn sticker_tab(app: &mut App, ui: &mut egui::Ui, palette: &Palette) {
     if let Some(dir) = share_pack {
         app.actions.push(Action::ShareStickerPack(dir));
     }
+    drop(grid);
+    app.actions.extend(preview_actions);
 }
 
 /// The page behind the strip's plus: import packs, start a pack, or make a
@@ -1747,14 +1756,20 @@ pub fn first_tile_id() -> egui::Id {
 /// What every sticker grid in the tab shares.
 struct GridContext<'a> {
     locale: crate::i18n::Locale,
-    /// Play animated stickers on hover.
+    /// Play animated stickers while window is active and unminimized.
     animate: bool,
     /// Local packs a sticker can be filed into.
     local: &'a [StickerPack],
+    /// Audio player for right-click enlarged sticker previews.
+    player: &'a crate::audio::Player,
+    saved_dir: &'a Path,
+    made_dir: &'a Path,
+    actions: std::cell::RefCell<&'a mut Vec<Action>>,
 }
 
-/// Sticker tiles. Click sends; right-click saves, removes, or files the tile
-/// into one of the local packs.
+/// Sticker tiles. Click sends; right-click shows a crisp enlarged live preview
+/// (with audio playback controls if the sticker has sound) plus save, remove,
+/// and local pack actions.
 fn sticker_grid(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -1777,7 +1792,7 @@ fn sticker_grid(
         unrecent_label.as_ref(),
     ];
     labels.extend(grid.local.iter().map(|pack| pack.name.as_str()));
-    let menu_width = widgets::menu_width(ui, &labels, true);
+    let menu_width = widgets::menu_width(ui, &labels, true).max(228.0);
     for row in stickers.chunks(columns) {
         ui.horizontal(|ui| {
             for path in row {
@@ -1788,25 +1803,65 @@ fn sticker_grid(
                 }
                 paint_tile(ui, palette, path, rect, response.hovered(), animate);
                 egui::Popup::context_menu(&response)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .width(menu_width)
                     .frame(widgets::menu_frame(palette))
                     .show(|ui| {
-                        // Lottie is receive-only; picker send/favorite/pack
-                        // actions currently assume raw WebP bytes.
-                        if path.extension().is_some_and(|extension| extension == "was") {
+                        let is_lottie = path.extension().is_some_and(|ext| ext == "was");
+                        let is_animated = is_lottie || moves(ui.ctx(), path);
+                        let audio = if is_lottie {
+                            None
+                        } else {
+                            sidecar_audio_in(
+                                ui.ctx(),
+                                path,
+                                Some(grid.saved_dir),
+                                Some(grid.made_dir),
+                            )
+                        };
+                        let key = format!("picker:{}", path.display());
+                        let close_clicked = {
+                            let mut actions = grid.actions.borrow_mut();
+                            super::image_preview::paint_sticker_preview_panel(
+                                ui,
+                                super::image_preview::StickerPreviewPanel {
+                                    path,
+                                    animated: is_animated,
+                                    audio_path: audio.as_deref(),
+                                    audio_downloading: false,
+                                    key: &key,
+                                    side: 208.0,
+                                    player: grid.player,
+                                    palette,
+                                    locale: grid.locale,
+                                },
+                                &mut actions,
+                            )
+                        };
+                        if close_clicked {
+                            ui.close();
                             return;
                         }
+                        // Lottie is receive-only; picker send/favorite/pack
+                        // actions currently assume raw WebP bytes.
+                        if is_lottie {
+                            return;
+                        }
+                        widgets::menu_separator(ui, palette);
                         if shelf == Shelf::Favorites {
                             if widgets::menu_item(ui, palette, Some(Icon::StarOff), &remove_label) {
                                 choices.forget = Some(path.clone());
+                                ui.close();
                             }
                         } else if widgets::menu_item(ui, palette, Some(Icon::Star), &save_label) {
                             choices.save = Some(path.clone());
+                            ui.close();
                         }
                         if shelf == Shelf::Recent
                             && widgets::menu_item(ui, palette, Some(Icon::X), &unrecent_label)
                         {
                             choices.unrecent = Some(path.clone());
+                            ui.close();
                         }
                         if !grid.local.is_empty() {
                             widgets::menu_separator(ui, palette);
@@ -1819,6 +1874,7 @@ fn sticker_grid(
                                 let icon = member.then_some(Icon::Check);
                                 if widgets::menu_item(ui, palette, icon, &pack.name) {
                                     choices.pack = Some((pack.dir.clone(), path.clone(), !member));
+                                    ui.close();
                                 }
                             }
                         }
@@ -1897,6 +1953,46 @@ fn paint_tile(
             palette.on_accent,
         );
     }
+}
+
+/// Resolves the companion audio sidecar for a sticker path, memoized by file stamp.
+pub(crate) fn sidecar_audio(ctx: &egui::Context, path: &Path) -> Option<PathBuf> {
+    sidecar_audio_in(ctx, path, None, None)
+}
+
+#[derive(Clone, Default)]
+struct AudioSidecarMemo(std::collections::HashMap<PathBuf, (FileStamp, Option<PathBuf>)>);
+
+fn sidecar_audio_in(
+    ctx: &egui::Context,
+    path: &Path,
+    saved_dir: Option<&Path>,
+    made_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let stamp = FileStamp::of(path);
+    let key = egui::Id::new("sticker-audio-sidecar-memo");
+    if let Some((seen, cached)) = ctx.data(|d| {
+        d.get_temp::<AudioSidecarMemo>(key)
+            .and_then(|memo| memo.0.get(path).cloned())
+    }) && seen == stamp
+    {
+        return cached;
+    }
+    let found = crate::archive::once::read(path).ok().and_then(|bytes| {
+        let empty = Path::new("");
+        crate::backend::sticker_maker::find_audio_sidecar(
+            path,
+            &bytes,
+            saved_dir.unwrap_or(empty),
+            made_dir.unwrap_or(empty),
+        )
+    });
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<AudioSidecarMemo>(key)
+            .0
+            .insert(path.to_path_buf(), (stamp, found.clone()));
+    });
+    found
 }
 
 /// Whether the sticker at `path` carries sound, memoized per file stamp so the

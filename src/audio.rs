@@ -349,6 +349,25 @@ impl Player {
         }
     }
 
+    /// Always plays `message` from 0:00 (restarting if already loaded), never toggling to pause.
+    pub fn play_from_start(&mut self, message: &str, path: &Path) -> Result<(), String> {
+        match &self.loaded {
+            Some(loaded) if loaded.message == message => self.restart(0.0),
+            _ => self.load(message, path, 0.0),
+        }
+    }
+
+    /// Whether `message` is currently loaded or decoding in this player.
+    pub fn is_active_for(&self, message: &str) -> bool {
+        self.decoding
+            .as_ref()
+            .is_some_and(|d| d.message == message)
+            || self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.message == message && !loaded.done)
+    }
+
     /// Clears the loaded clip and releases the output device.
     pub fn stop(&mut self) {
         self.output = None;

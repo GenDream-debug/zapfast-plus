@@ -2404,8 +2404,8 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 picture.min + vec2(draft.crop.x as f32, draft.crop.y as f32) * scale,
                 egui::Vec2::splat(draft.crop.side as f32 * scale),
             );
-            // Dim what the sticker leaves out.
-            let shade = Color32::from_rgba_unmultiplied(4, 2, 3, 178);
+            // Dim what the sticker leaves out using theme tokens.
+            let shade = palette.window.gamma_multiply(0.72);
             for outside in [
                 egui::Rect::from_min_max(picture.min, pos2(picture.max.x, crop.min.y)),
                 egui::Rect::from_min_max(pos2(picture.min.x, crop.max.y), picture.max),
@@ -2427,10 +2427,10 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
             ui.painter().rect_stroke(
                 crop.expand(3.0),
                 CornerRadius::same(4),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 120)),
+                Stroke::new(1.0, palette.shadow.gamma_multiply(0.85)),
                 egui::StrokeKind::Outside,
             );
-            let guides = Stroke::new(1.0, Color32::from_white_alpha(44));
+            let guides = Stroke::new(1.0, palette.on_accent.gamma_multiply(0.28));
             for step in 1..3 {
                 let x = crop.left() + crop.width() * step as f32 / 3.0;
                 let y = crop.top() + crop.height() * step as f32 / 3.0;
@@ -2442,7 +2442,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
             ui.painter().rect_stroke(
                 crop,
                 2.0,
-                Stroke::new(2.0, Color32::WHITE),
+                Stroke::new(2.0, palette.on_accent),
                 egui::StrokeKind::Inside,
             );
             for corner in [
@@ -2451,12 +2451,9 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 crop.left_bottom(),
                 crop.right_bottom(),
             ] {
-                ui.painter().circle_filled(
-                    corner,
-                    5.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 150),
-                );
-                ui.painter().circle_filled(corner, 3.5, Color32::WHITE);
+                ui.painter()
+                    .circle_filled(corner, 5.0, palette.shadow.gamma_multiply(0.9));
+                ui.painter().circle_filled(corner, 3.5, palette.on_accent);
             }
             // Stage badges drawn over the picture, never dimmed by the crop shade.
             paint_maker_pill(

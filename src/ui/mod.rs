@@ -49,6 +49,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     track_keyboard_focus(ctx);
     info::release_thumbnails(app, ctx);
     picker::release_gif_animations(app, ctx);
+    // Track whether any enlarged sticker preview (modal or right-click popup)
+    // is rendered this frame so closing it cleanly stops preview audio.
+    ctx.data_mut(|data| {
+        data.insert_temp(image_preview::sticker_preview_drawn_id(), false);
+        data.insert_temp(
+            image_preview::sticker_preview_audio_key_id(),
+            app.sticker_preview_audio_key.clone(),
+        );
+        data.insert_temp(
+            image_preview::sticker_preview_muted_id(),
+            app.sticker_preview_muted,
+        );
+    });
     // The message list sets it again when it is drawn with focus.
     app.messages_focused = false;
     // Locked, nothing else is drawn: no chat list, no messages, no dialogs,
@@ -1007,33 +1020,10 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
     if !fastframe_titlebar::enabled() {
         return;
     }
-    let palette = app.palette;
-    let style = fastframe_titlebar::Style {
-        // GNOME's round buttons carry the text colour on the hover surface;
-        // Windows' glyphs are quieter, in the secondary colour.
-        icon: if cfg!(target_os = "linux") {
-            palette.text
-        } else {
-            palette.secondary
-        },
-        button: palette.surface_hover,
-        header_height: theme::TOP_BAR_HEIGHT,
-    };
-    // Literal calls, so xgettext extracts each label.
-    let minimize = crate::i18n::gettext(app.locale, "Minimize");
-    let maximize = crate::i18n::gettext(app.locale, "Maximize");
-    let restore = crate::i18n::gettext(app.locale, "Restore");
-    let close = crate::i18n::gettext(app.locale, "Close");
-    let labels = fastframe_titlebar::Labels {
-        minimize: &minimize,
-        maximize: &maximize,
-        restore: &restore,
-        close: &close,
-    };
-    fastframe_titlebar::controls(ui, &style, &labels);
+    draw_window_controls(app, ui);
     // The buttons draw in egui's foreground layer, as the call screen, the
     // media viewer and dialogs do; a newer area there would cover them, and a
-    // modal one would take their clicks. These are the crate's area names.
+    // modal one would take their clicks.
     let layout = fastframe_titlebar::layout();
     for (area, buttons) in [
         ("fastframe-titlebar-left", &layout.left),
@@ -1051,8 +1041,281 @@ fn window_chrome(app: &App, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
+fn window_control_rect_id(button: fastframe_titlebar::Button) -> egui::Id {
+    egui::Id::new(("window-control-rect", button as u8))
+}
+
+/// Renders fixed-geometry window caption buttons with zero layout shift across
+/// idle, hover, and press states, using 100% theme tokens.
+fn draw_window_controls(app: &App, ui: &mut egui::Ui) {
+    use fastframe_titlebar::Button;
+
+    if !fastframe_titlebar::visible(ui.ctx()) {
+        return;
+    }
+    let palette = app.palette;
+    let maximized = ui
+        .ctx()
+        .input(|input| input.viewport().maximized.unwrap_or(false));
+    let window = ui.ctx().content_rect();
+    let linux = cfg!(target_os = "linux");
+    let (btn_w, btn_h, gap, margin, top, radius) = if linux {
+        (28.0_f32, 28.0_f32, 8.0_f32, 14.0_f32, 14.0_f32, 14.0_f32)
+    } else {
+        (
+            36.0_f32,
+            36.0_f32,
+            0.0_f32,
+            5.0_f32,
+            ((theme::TOP_BAR_HEIGHT - 36.0) * 0.5 + 2.0).round(),
+            6.0_f32,
+        )
+    };
+    let minimize = crate::i18n::gettext(app.locale, "Minimize");
+    let maximize = crate::i18n::gettext(app.locale, "Maximize");
+    let restore = crate::i18n::gettext(app.locale, "Restore");
+    let close = crate::i18n::gettext(app.locale, "Close");
+    let layout = fastframe_titlebar::layout();
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+
+    for (right, buttons) in [(false, &layout.left), (true, &layout.right)] {
+        if buttons.is_empty() {
+            continue;
+        }
+        let total_w =
+            buttons.len() as f32 * btn_w + buttons.len().saturating_sub(1) as f32 * gap;
+        let origin_x = if right {
+            (window.right() - margin - total_w).round()
+        } else {
+            (window.left() + margin).round()
+        };
+        let origin = egui::pos2(origin_x, (window.top() + top).round());
+        let area_name = if right {
+            "fastframe-titlebar-right"
+        } else {
+            "fastframe-titlebar-left"
+        };
+        egui::Area::new(egui::Id::new(area_name))
+            .fixed_pos(origin)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(vec2(total_w, btn_h));
+                ui.set_max_size(vec2(total_w, btn_h));
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let _ = ui.allocate_exact_size(vec2(total_w, btn_h), egui::Sense::hover());
+                for (index, &button) in buttons.iter().enumerate() {
+                    let slot = egui::Rect::from_min_size(
+                        egui::pos2(origin.x + index as f32 * (btn_w + gap), origin.y),
+                        vec2(btn_w, btn_h),
+                    );
+                    let id = egui::Id::new((area_name, index, button as u8));
+                    let response = ui.interact(slot, id, egui::Sense::click());
+                    #[cfg(test)]
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(window_control_rect_id(button), slot));
+                    let (label, command) = match button {
+                        Button::Minimize => (
+                            minimize.as_ref(),
+                            egui::ViewportCommand::Minimized(true),
+                        ),
+                        Button::Maximize if maximized => (
+                            restore.as_ref(),
+                            egui::ViewportCommand::Maximized(false),
+                        ),
+                        Button::Maximize => (
+                            maximize.as_ref(),
+                            egui::ViewportCommand::Maximized(true),
+                        ),
+                        Button::Close => (close.as_ref(), egui::ViewportCommand::Close),
+                    };
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                    });
+                    let hovered = response.hovered();
+                    let pressed = response.is_pointer_button_down_on();
+                    let is_close = button == Button::Close;
+                    let (fill, glyph) = if is_close {
+                        if pressed {
+                            (
+                                theme::blend(palette.danger, palette.window, 0.22),
+                                palette.on_accent,
+                            )
+                        } else if hovered {
+                            (palette.danger, palette.on_accent)
+                        } else {
+                            (
+                                if linux {
+                                    palette.surface
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                },
+                                if linux {
+                                    palette.text
+                                } else {
+                                    palette.secondary
+                                },
+                            )
+                        }
+                    } else if pressed {
+                        (palette.surface_active, palette.text)
+                    } else if hovered {
+                        (palette.surface_hover, palette.text)
+                    } else {
+                        (
+                            if linux {
+                                palette.surface
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            },
+                            if linux {
+                                palette.text
+                            } else {
+                                palette.secondary
+                            },
+                        )
+                    };
+                    let painter = ui.painter();
+                    if fill.a() > 0 {
+                        painter.rect_filled(slot, CornerRadius::same(radius as u8), fill);
+                    }
+                    let c = egui::pos2(snap(slot.center().x), snap(slot.center().y));
+                    match button {
+                        Button::Minimize => {
+                            let stroke = Stroke::new(1.35, glyph);
+                            painter.line_segment(
+                                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
+                                stroke,
+                            );
+                        }
+                        Button::Maximize if maximized => {
+                            let stroke = Stroke::new(1.3, glyph);
+                            let front = egui::Rect::from_center_size(
+                                egui::pos2(c.x - 1.0, c.y + 1.0),
+                                vec2(8.0, 8.0),
+                            );
+                            painter.rect_stroke(
+                                front,
+                                CornerRadius::same(1),
+                                stroke,
+                                egui::StrokeKind::Middle,
+                            );
+                            let b_left = front.left() + 2.0;
+                            let b_top = front.top() - 2.0;
+                            let b_right = front.right() + 2.0;
+                            let b_bottom = front.bottom() - 2.0;
+                            painter.line_segment(
+                                [egui::pos2(b_left, front.top()), egui::pos2(b_left, b_top)],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(b_left, b_top), egui::pos2(b_right, b_top)],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(b_right, b_top), egui::pos2(b_right, b_bottom)],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(front.right(), b_bottom),
+                                    egui::pos2(b_right, b_bottom),
+                                ],
+                                stroke,
+                            );
+                        }
+                        Button::Maximize => {
+                            let stroke = Stroke::new(1.35, glyph);
+                            let sq = egui::Rect::from_center_size(c, vec2(9.5, 9.5));
+                            painter.rect_stroke(
+                                sq,
+                                CornerRadius::same(1),
+                                stroke,
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                        Button::Close => {
+                            let stroke = Stroke::new(1.45, glyph);
+                            let h = 4.75;
+                            painter.line_segment(
+                                [egui::pos2(c.x - h, c.y - h), egui::pos2(c.x + h, c.y + h)],
+                                stroke,
+                            );
+                            painter.line_segment(
+                                [egui::pos2(c.x + h, c.y - h), egui::pos2(c.x - h, c.y + h)],
+                                stroke,
+                            );
+                        }
+                    }
+                    if response.on_hover_text(label).clicked() {
+                        ui.ctx().send_viewport_cmd(command);
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(test)]
 mod idle_tests {
     use super::*;
+
+    #[test]
+    fn window_controls_never_shift_across_idle_hover_and_press() {
+        use fastframe_titlebar::Button;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let prev = fastframe_titlebar::enabled();
+        fastframe_titlebar::set_enabled(true);
+
+        let run = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1180.0, 780.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| draw_window_controls(&app, ui),
+            );
+            output.textures_delta.clear();
+            [
+                ctx.data(|d| d.get_temp::<egui::Rect>(window_control_rect_id(Button::Minimize)))
+                    .expect("minimize"),
+                ctx.data(|d| d.get_temp::<egui::Rect>(window_control_rect_id(Button::Maximize)))
+                    .expect("maximize"),
+                ctx.data(|d| d.get_temp::<egui::Rect>(window_control_rect_id(Button::Close)))
+                    .expect("close"),
+            ]
+        };
+
+        let idle = run(Vec::new());
+        for rect in idle {
+            let hover = run(vec![egui::Event::PointerMoved(rect.center())]);
+            let press = run(vec![
+                egui::Event::PointerMoved(rect.center()),
+                egui::Event::PointerButton {
+                    pos: rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(idle, hover, "buttons shifted on hover");
+            assert_eq!(idle, press, "buttons shifted on press");
+        }
+        fastframe_titlebar::set_enabled(prev);
+    }
 
     #[test]
     fn settings_uses_panel_background_not_wallpaper_color() {

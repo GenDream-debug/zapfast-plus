@@ -1498,13 +1498,277 @@ fn navigation_overlay(
     }
 }
 
-/// Height kept below a sticker for its favorite button and the card margins.
-const STICKER_BUTTON_ROOM: f32 = 110.0;
+/// Height kept below a sticker for its favorite button, audio bar and card margins.
+const STICKER_BUTTON_ROOM: f32 = 148.0;
 /// A sticker's side in the viewer, as in WhatsApp's: a card, not the window.
 /// Animated frames are decoded at most 320 pixels wide, so this stays sharp.
 const STICKER_VIEW_SIDE: f32 = 300.0;
 
-/// Shows a sticker on a square card over the chat. A click on the sticker,
+/// Temp-data id tracking whether any enlarged sticker preview (modal or
+/// right-click popup in chat/picker) was rendered this frame.
+pub(crate) fn sticker_preview_drawn_id() -> egui::Id {
+    egui::Id::new("sticker-preview-drawn")
+}
+
+/// Temp-data id holding the current sticker preview audio key for this frame.
+pub(crate) fn sticker_preview_audio_key_id() -> egui::Id {
+    egui::Id::new("sticker-preview-audio-key")
+}
+
+/// Temp-data id holding whether sticker preview audio is muted for this frame.
+pub(crate) fn sticker_preview_muted_id() -> egui::Id {
+    egui::Id::new("sticker-preview-muted")
+}
+
+pub(crate) fn mark_sticker_preview_drawn(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(sticker_preview_drawn_id(), true));
+}
+
+/// Parameters for the shared enlarged live sticker preview panel used in the
+/// left-click modal, chat right-click menu, and sticker picker right-click menu.
+pub(crate) struct StickerPreviewPanel<'a> {
+    pub path: &'a Path,
+    pub animated: bool,
+    pub audio_path: Option<&'a Path>,
+    pub audio_downloading: bool,
+    pub key: &'a str,
+    pub side: f32,
+    pub player: &'a crate::audio::Player,
+    pub palette: &'a crate::theme::Palette,
+    pub locale: crate::i18n::Locale,
+}
+
+/// Renders a crisp enlarged live sticker preview (static, animated WebP, or
+/// Lottie `.was`) with a top-right close button and optional audio controls
+/// (play/pause, replay, stop, mute/unmute, progress timer).
+/// Returns `true` if the close button was clicked.
+pub(crate) fn paint_sticker_preview_panel(
+    ui: &mut egui::Ui,
+    panel: StickerPreviewPanel<'_>,
+    actions: &mut Vec<Action>,
+) -> bool {
+    use crate::audio::State;
+    use crate::image_preview::STICKER_PREVIEW_AUDIO_ID;
+
+    let ctx = ui.ctx().clone();
+    mark_sticker_preview_drawn(&ctx);
+    let palette = panel.palette;
+    let active_key = ctx
+        .data(|d| d.get_temp::<Option<String>>(sticker_preview_audio_key_id()))
+        .flatten();
+    let muted = ctx
+        .data(|d| d.get_temp::<bool>(sticker_preview_muted_id()))
+        .unwrap_or(false);
+    let is_this_active = active_key.as_deref() == Some(panel.key);
+
+    if let Some(audio) = panel.audio_path
+        && !is_this_active
+        && !muted
+    {
+        actions.push(Action::PlayStickerPreviewAudio {
+            key: panel.key.to_owned(),
+            path: audio.to_path_buf(),
+            replay: true,
+        });
+    }
+
+    let status = if is_this_active {
+        panel.player.status(STICKER_PREVIEW_AUDIO_ID)
+    } else {
+        panel.player.status("")
+    };
+    let audio_sync = (status.state == State::Playing).then_some(status.position);
+    let animate = ui.ctx().input(|i| !i.viewport().minimized.unwrap_or(false));
+
+    let mut close_clicked = false;
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(panel.side), egui::Sense::hover());
+        // Subtle theme-safe backdrop stage behind transparent stickers.
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(theme::RADIUS),
+            palette.surface.gamma_multiply(0.55),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(theme::RADIUS),
+            Stroke::new(1.0, palette.hairline()),
+            egui::StrokeKind::Inside,
+        );
+        paint_sticker_inner(
+            ui,
+            panel.path,
+            panel.animated,
+            rect.shrink(8.0),
+            palette,
+            animate,
+            audio_sync,
+        );
+        // Subtle top-right close button.
+        let close_rect = Rect::from_min_size(pos2(rect.right() - 28.0, rect.top() + 6.0), Vec2::splat(22.0));
+        let close_resp = ui
+            .interact(
+                close_rect,
+                egui::Id::new(("sticker-preview-close", panel.key)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(crate::i18n::gettext(panel.locale, "Close"));
+        let close_fill = if close_resp.hovered() {
+            palette.surface_hover
+        } else {
+            palette.overlay.gamma_multiply(0.85)
+        };
+        ui.painter().circle_filled(close_rect.center(), 11.0, close_fill);
+        theme::paint_icon(
+            ui,
+            Icon::X,
+            close_rect,
+            12.0,
+            if close_resp.hovered() {
+                palette.text
+            } else {
+                palette.secondary
+            },
+        );
+        if close_resp.clicked() {
+            close_clicked = true;
+        }
+
+        if panel.audio_path.is_some() || panel.audio_downloading {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.hairline()))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.set_width((panel.side - 14.0).max(120.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if panel.audio_downloading && panel.audio_path.is_none() {
+                            theme::spinner(ui, 14.0, palette.accent);
+                            theme::text(
+                                ui,
+                                crate::i18n::gettext(panel.locale, "Loading audio…"),
+                                theme::regular(11.5),
+                                palette.secondary,
+                            );
+                            return;
+                        }
+                        if let Some(audio) = panel.audio_path {
+                            let playing = status.state == State::Playing;
+                            let play_icon = if playing { Icon::Pause } else { Icon::Play };
+                            let play_tip = if playing {
+                                crate::i18n::gettext(panel.locale, "Pause")
+                            } else {
+                                crate::i18n::gettext(panel.locale, "Play")
+                            };
+                            if theme::icon_button(
+                                ui,
+                                play_icon,
+                                14.0,
+                                palette.accent,
+                                palette.text,
+                                play_tip.as_ref(),
+                            )
+                            .clicked()
+                            {
+                                if muted && !playing {
+                                    actions.push(Action::ToggleStickerPreviewMute);
+                                }
+                                if is_this_active {
+                                    actions.push(Action::ToggleStickerPreviewAudio {
+                                        path: audio.to_path_buf(),
+                                    });
+                                } else {
+                                    actions.push(Action::PlayStickerPreviewAudio {
+                                        key: panel.key.to_owned(),
+                                        path: audio.to_path_buf(),
+                                        replay: true,
+                                    });
+                                }
+                            }
+                            if theme::icon_button(
+                                ui,
+                                Icon::RotateLeft,
+                                13.0,
+                                palette.secondary,
+                                palette.text,
+                                crate::i18n::gettext(panel.locale, "Replay").as_ref(),
+                            )
+                            .clicked()
+                            {
+                                if muted {
+                                    actions.push(Action::ToggleStickerPreviewMute);
+                                }
+                                crate::animation::restart(ui.ctx(), panel.path);
+                                actions.push(Action::PlayStickerPreviewAudio {
+                                    key: panel.key.to_owned(),
+                                    path: audio.to_path_buf(),
+                                    replay: true,
+                                });
+                            }
+                            if theme::icon_button(
+                                ui,
+                                Icon::X,
+                                13.0,
+                                palette.secondary,
+                                palette.danger,
+                                crate::i18n::gettext(panel.locale, "Stop audio").as_ref(),
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::StopStickerPreviewAudio);
+                            }
+                            let mute_icon = if muted { Icon::VolumeX } else { Icon::Volume2 };
+                            let mute_tip = if muted {
+                                crate::i18n::gettext(panel.locale, "Unmute")
+                            } else {
+                                crate::i18n::gettext(panel.locale, "Mute")
+                            };
+                            if theme::icon_button(
+                                ui,
+                                mute_icon,
+                                13.0,
+                                if muted {
+                                    palette.danger
+                                } else {
+                                    palette.secondary
+                                },
+                                palette.text,
+                                mute_tip.as_ref(),
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::ToggleStickerPreviewMute);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = if status.total > std::time::Duration::ZERO {
+                                    let secs = status
+                                        .position
+                                        .as_secs()
+                                        .min(status.total.as_secs()) as u32;
+                                    crate::util::duration(secs)
+                                } else {
+                                    "0:00".to_owned()
+                                };
+                                theme::text(
+                                    ui,
+                                    label,
+                                    theme::tabular(fastframe_fonts::Weight::Medium, 11.0),
+                                    palette.secondary,
+                                );
+                            });
+                        }
+                    });
+                });
+        }
+    });
+    close_clicked
+}
+
+/// Shows a sticker on a square card over the chat. A click on the close button,
 /// the backdrop, or Escape closes it.
 pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
     let Some(preview) = app.sticker_view.clone() else {
@@ -1513,31 +1777,39 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
     let palette = app.palette;
     let favorite = preview.favorite(&app.stickers_saved).cloned();
     let side = sticker_side(ctx.content_rect().size());
+    let key = format!("modal:{}", preview.path().display());
     let card = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.0, palette.outline))
         .corner_radius(CornerRadius::same(theme::RADIUS + 4))
-        .inner_margin(Margin::same(20))
+        .inner_margin(Margin::same(16))
         .shadow(palette.modal_shadow());
+    let mut actions = Vec::new();
     let response = egui::Modal::new(sticker_modal_id())
         .frame(card)
         .backdrop_color(palette.shadow)
         .show(ctx, |ui| {
             ui.set_width(side);
+            let close_clicked = paint_sticker_preview_panel(
+                ui,
+                StickerPreviewPanel {
+                    path: preview.path(),
+                    animated: preview.animated(),
+                    audio_path: preview.audio(),
+                    audio_downloading: false,
+                    key: &key,
+                    side,
+                    player: &app.player,
+                    palette: &palette,
+                    locale: app.locale,
+                },
+                &mut actions,
+            );
+            if close_clicked {
+                actions.push(Action::CloseStickerPreview);
+            }
             ui.vertical_centered(|ui| {
-                // A click on the sticker closes the card, as Escape does. It
-                // only takes clicks: focusable, it would be a nameless first
-                // stop, before the favorite button.
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::splat(side), egui::Sense::CLICK);
-                paint_sticker(ui, &preview, rect, &palette);
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    app.actions.push(Action::CloseStickerPreview);
-                }
-                ui.add_space(16.0);
+                ui.add_space(12.0);
                 // Favorites sync still assumes WebP media. Never advertise
                 // it for native .was stickers until that protocol path exists.
                 if preview
@@ -1564,13 +1836,14 @@ pub fn show_sticker(app: &mut App, ctx: &egui::Context) {
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(sticker_favorite_id(), button.rect));
                 if button.clicked() {
-                    app.actions.push(action);
+                    actions.push(action);
                 }
             });
         });
     if response.should_close() {
-        app.actions.push(Action::CloseStickerPreview);
+        actions.push(Action::CloseStickerPreview);
     }
+    app.actions.extend(actions);
 }
 
 /// The sticker view's `Modal`, the layer it is drawn on.
@@ -1589,15 +1862,18 @@ fn sticker_side(viewport: Vec2) -> f32 {
     ((viewport.y - STICKER_BUTTON_ROOM).min(viewport.x - 48.0)).clamp(64.0, STICKER_VIEW_SIDE)
 }
 
-fn paint_sticker(
+fn paint_sticker_inner(
     ui: &mut egui::Ui,
-    preview: &crate::image_preview::StickerPreview,
+    path: &Path,
+    animated: bool,
     rect: Rect,
     palette: &crate::theme::Palette,
+    animate: bool,
+    sync_position: Option<std::time::Duration>,
 ) {
     let full = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-    let loaded = if preview.animated() {
-        match crate::animation::frame(ui, preview.path(), rect, true) {
+    let loaded = if animated {
+        match crate::animation::frame_synced(ui, path, rect, animate, sync_position) {
             crate::animation::Frame::Ready(texture) => {
                 ui.painter().image(
                     texture.id(),
@@ -1611,7 +1887,7 @@ fn paint_sticker(
             crate::animation::Frame::Unavailable => Some(false),
         }
     } else {
-        let image = crate::ui::widgets::file_image(ui, preview.path());
+        let image = crate::ui::widgets::file_image(ui, path);
         match image.load_for_size(ui.ctx(), rect.size()) {
             Ok(egui::load::TexturePoll::Ready { texture }) => {
                 image.paint_at(ui, fit_within(texture.size, rect));

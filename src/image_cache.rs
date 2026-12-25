@@ -133,41 +133,13 @@ impl egui::load::ImageLoader for BoundedImageLoader {
 
                 let ctx_clone = ctx.clone();
                 let cache = Arc::clone(&self.cache);
-                let _ = std::thread::Builder::new()
-                    .name("zapfast-image-decode".into())
-                    .spawn(move || {
-                        let path = uri_owned.strip_prefix("file://").map(|p| {
-                            #[cfg(windows)]
-                            let p = p.strip_prefix('/').unwrap_or(p);
-                            std::path::Path::new(p)
-                        });
-                        let result = if let Some(path) =
-                            path.filter(|p| crate::archive::once::protected(p))
-                        {
-                            crate::archive::once::read(path)
-                                .map_err(|e| e.to_string())
-                                .and_then(|data| decode_bounded_image_bytes(&data, max_side))
-                        } else {
-                            decode_bounded_image_bytes(&bytes, max_side)
-                        }
-                        .map(Arc::new);
-                        let repaint = {
-                            let mut guard = cache
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                                guard.entry(uri_owned)
-                            {
-                                *entry.get_mut() = Poll::Ready(result);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if repaint {
-                            ctx_clone.request_repaint();
-                        }
-                    });
+                image_decode_pool().send_blocking(ImageDecodeJob {
+                    uri_owned,
+                    bytes: bytes.to_vec(),
+                    max_side,
+                    ctx: ctx_clone,
+                    cache,
+                }).ok();
                 Ok(ImagePoll::Pending { size: None })
             }
             Err(err) => Err(err),
@@ -208,6 +180,64 @@ impl egui::load::ImageLoader for BoundedImageLoader {
             .values()
             .any(Poll::is_pending)
     }
+}
+
+struct ImageDecodeJob {
+    uri_owned: String,
+    bytes: Vec<u8>,
+    max_side: u32,
+    ctx: egui::Context,
+    cache: Arc<Mutex<HashMap<String, DecodedEntry>>>,
+}
+
+fn image_decode_pool() -> &'static async_channel::Sender<ImageDecodeJob> {
+    static TX: std::sync::OnceLock<async_channel::Sender<ImageDecodeJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = async_channel::unbounded::<ImageDecodeJob>();
+        for idx in 0..4 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("zapfast-img-{idx}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let path = job.uri_owned.strip_prefix("file://").map(|p| {
+                            #[cfg(windows)]
+                            let p = p.strip_prefix('/').unwrap_or(p);
+                            std::path::Path::new(p)
+                        });
+                        let result = if let Some(path) =
+                            path.filter(|p| crate::archive::once::protected(p))
+                        {
+                            crate::archive::once::read(path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|data| decode_bounded_image_bytes(&data, job.max_side))
+                        } else {
+                            decode_bounded_image_bytes(&job.bytes, job.max_side)
+                        }
+                        .map(Arc::new);
+                        let repaint = {
+                            let mut guard = job
+                                .cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                                guard.entry(job.uri_owned)
+                            {
+                                *entry.get_mut() = Poll::Ready(result);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if repaint {
+                            job.ctx.request_repaint();
+                        }
+                    }
+                });
+        }
+        tx
+    })
 }
 
 /// Installs `BoundedImageLoader` so static raster images are always bounded

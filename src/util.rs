@@ -813,9 +813,9 @@ fn plain_disc(size: usize) -> Vec<u8> {
             let distance = ((px - center).powi(2) + (py - center).powi(2)).sqrt();
             let coverage = (radius - distance + 0.5).clamp(0.0, 1.0);
             let index = (y * size + x) * 4;
-            rgba[index] = 7;
-            rgba[index + 1] = 7;
-            rgba[index + 2] = 9;
+            rgba[index] = 15;
+            rgba[index + 1] = 30;
+            rgba[index + 2] = 36;
             rgba[index + 3] = (coverage * 255.0) as u8;
         }
     }
@@ -823,16 +823,15 @@ fn plain_disc(size: usize) -> Vec<u8> {
 }
 
 /// Converts the logo to a monochrome macOS menu-bar template: the disc,
-/// with the bubble and plus cut out of it.
+/// with the emerald bubble and lightning bolt cut out of it cleanly.
 pub fn tray_template_rgba(size: usize) -> Vec<u8> {
     // The flat mark at every size: a template has no room for shading.
     let mut rgba = render_mark(SMALL_MARK, size).unwrap_or_else(|| plain_disc(size));
-    // The red strokes sit on the black disc: red excess over green measures
-    // stroke coverage so both shapes cut cleanly out of the template.
-    const STROKE_RED: f32 = 207.0;
+    // The dark slate-teal disc has low green/blue (<= 32), while the bubble
+    // and lightning bolt are bright emerald-teal / mint (green >= 185).
     for pixel in rgba.as_chunks_mut::<4>().0 {
-        let stroke = ((f32::from(pixel[0]) - f32::from(pixel[1])) / STROKE_RED).clamp(0.0, 1.0);
-        let disc = 1.0 - stroke;
+        let fg = ((f32::from(pixel[1]).max(f32::from(pixel[2])) - 36.0) / 150.0).clamp(0.0, 1.0);
+        let disc = 1.0 - fg;
         pixel[3] = (f32::from(pixel[3]) * disc).round() as u8;
         pixel[0] = 0;
         pixel[1] = 0;
@@ -1476,10 +1475,9 @@ mod tests {
         let template = tray_template_rgba(size);
         let alpha = |x: usize, y: usize| template[(y * size + x) * 4 + 3];
         assert_eq!(alpha(0, 0), 0);
-        assert_eq!(alpha(32, 32), 255, "inside the bubble is disc");
-        assert_eq!(alpha(32, 4), 255, "so is the rim above it");
-        let outline = (0..32).map(|y| alpha(32, y)).min().unwrap();
-        assert!(outline < 40, "the outline is cut out: {outline}");
+        assert_eq!(alpha(32, 4), 255, "the rim above the bubble is disc");
+        // The emerald chat bubble and bolt in the centre are cut out.
+        assert!(alpha(32, 32) < 40, "the bubble center is cut out: {}", alpha(32, 32));
         assert!(
             template
                 .as_chunks::<4>()
