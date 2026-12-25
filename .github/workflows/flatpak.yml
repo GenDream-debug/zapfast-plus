@@ -1,0 +1,48 @@
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+    paths: &flatpak-paths
+      - packaging/flatpak/**
+      - packaging/applications/*.desktop
+      - packaging/icons/zapfast.svg
+      - .github/workflows/flatpak.yml
+      - .cargo/**
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - build.rs
+  pull_request:
+    paths: *flatpak-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate offline Cargo sources
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -m venv /tmp/flatpak-generator
+          /tmp/flatpak-generator/bin/pip install aiohttp tomlkit PyYAML
+          PATH="/tmp/flatpak-generator/bin:$PATH" python3 packaging/flatpak/test-packaging.py
+          PATH="/tmp/flatpak-generator/bin:$PATH" packaging/flatpak/flathub.sh HEAD /tmp/zapfast-flathub
+          cp /tmp/zapfast-flathub/cargo-sources.json packaging/flatpak/
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak/rocks.zapfast.ZapFast.yml
+          bundle: zapfast-test-x86_64.flatpak
+          cache: false

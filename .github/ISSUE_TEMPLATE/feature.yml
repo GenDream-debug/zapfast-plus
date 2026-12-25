@@ -1,0 +1,51 @@
+name: Feature Request
+description: Suggest a new feature, privacy option, or UX improvement for ZapFast Plus.
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to make **ZapFast Plus** better? Describe the use case clearly below.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-flight Checklist
+      options:
+        - label: I searched open and closed issues to make sure this hasn't already been requested.
+          required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Privacy & Ghost Mode
+        - Status & Media
+        - Chats & Groups
+        - Calls & Audio
+        - Stickers & Editor
+        - Desktop, Tray & Notifications
+        - Performance & Packaging
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or need does this address?
+      description: Explain what you are trying to do today and what is missing.
+      placeholder: "When I ..., I can't ..., so I currently have to ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working in ZapFast Plus.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context or Mockups (Optional)
+      description: Add any screenshots, references, or extra details here.
