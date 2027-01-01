@@ -14,9 +14,8 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
-    value
-        .len()
-        .is_multiple_of(2)
+    // Slicing by bytes would panic inside a character of more than one.
+    (value.len().is_multiple_of(2) && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| {
             (0..value.len())
                 .step_by(2)
@@ -1572,6 +1571,14 @@ mod tests {
 #[cfg(test)]
 mod giphy_tests {
     use super::*;
+
+    #[test]
+    fn hex_with_other_letters_is_refused() {
+        assert_eq!(unhex("00ff"), Some(vec![0, 255]));
+        for value in ["0", "zz", "aéa", "+f"] {
+            assert_eq!(unhex(value), None, "{value}");
+        }
+    }
 
     #[test]
     fn the_users_key_wins_and_is_trimmed() {

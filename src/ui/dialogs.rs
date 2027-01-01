@@ -11,7 +11,7 @@ use crate::theme::{self, Icon, Palette};
 
 /// The dialogs' `Modal`, the layer they are drawn on.
 pub(crate) fn modal_id() -> egui::Id {
-    egui::Id::new("dialog")
+    egui::Id::unique("dialog")
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -43,6 +43,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::PairWithPhone => 380.0,
                 Dialog::NewContact => 380.0,
                 Dialog::NewChat => 420.0,
+                Dialog::SendContact(_) => {
+                    420.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(1.0))
+                }
                 Dialog::UnlockLockedChats => {
                     let setup = app.settings.chat_lock_code_hash.is_none();
                     let wide = setup
@@ -110,6 +113,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::PairWithPhone => pair_with_phone(app, ui),
                 Dialog::NewContact => new_contact(app, ui),
                 Dialog::NewChat => new_chat(app, ui),
+                Dialog::SendContact(id) => send_contact(app, ui, &id),
                 Dialog::UnlockLockedChats => unlock_locked_chats(app, ui),
                 Dialog::ConfirmLockChat(id) => confirm_lock_chat(app, ui, &id),
                 Dialog::ConfirmDeleteChat(id) => confirm_delete_chat(app, ui, &id),
@@ -165,7 +169,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if matches!(app.dialog, Some(Dialog::Forward { .. })) {
         ctx.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new(("forward-layout", "modal")),
+                egui::Id::unique(("forward-layout", "modal")),
                 response.response.rect,
             )
         });
@@ -325,7 +329,7 @@ fn interactive_option(
     };
     let response = ui.interact(rect, id, sense);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &option.title)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &option.title)
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, rect));
     if ui.is_enabled() && (response.hovered() || response.has_focus()) {
@@ -693,7 +697,7 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
     title(ui, app, &crate::i18n::gettext(app.locale, "New chat"));
     let width = ui.available_width();
     let search_hint = crate::i18n::gettext(app.locale, "Search contacts");
-    let field = egui::Id::new("new-chat-search");
+    let field = egui::Id::unique("new-chat-search");
     // Enter opens the first match the list highlights. It is taken before
     // the field reads the key, so the field does not lose focus first. The
     // matches are worked out after the field, so they include this frame's
@@ -777,6 +781,173 @@ fn new_chat(app: &mut App, ui: &mut egui::Ui) {
         });
 }
 
+/// Choose a saved person or a direct-chat contact, then confirm who receives the card.
+fn send_contact(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+    if let Some(contact) = app.send_contact_picked.clone() {
+        confirm_send_contact(app, ui, chat, &contact);
+        return;
+    }
+    let palette = app.palette;
+    title(ui, app, &crate::i18n::gettext(app.locale, "Send contact"));
+    let width = ui.available_width();
+    let search = super::widgets::search_field(
+        ui,
+        &palette,
+        egui::Id::unique("send-contact-search"),
+        &mut app.send_contact_search,
+        &crate::i18n::gettext(app.locale, "Search contacts"),
+        width,
+    );
+    if std::mem::take(&mut app.focus_send_contact) || ui.memory(|memory| memory.focused().is_none())
+    {
+        search.request_focus();
+    }
+    let needle = crate::util::search_key(app.send_contact_search.trim());
+    let contacts: Vec<_> = shareable_contacts(app, &needle)
+        .into_iter()
+        .filter(|id| id != chat)
+        .collect();
+    egui::ScrollArea::vertical()
+        .id_salt("send-contact-list")
+        .max_height((ui.ctx().content_rect().height() - 280.0).clamp(100.0, 420.0))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if contacts.is_empty() {
+                theme::text(
+                    ui,
+                    crate::i18n::gettext(app.locale, "No matching contacts"),
+                    theme::regular(13.0),
+                    palette.secondary,
+                );
+            }
+            for contact in contacts {
+                let name = app.display_name(&contact);
+                let detail = crate::model::phone_of(&contact).map(crate::util::phone);
+                let clicked = ui
+                    .push_id(&contact, |ui| {
+                        super::chats::person_row(app, ui, &contact, &name, detail.as_deref(), false)
+                            .clicked()
+                    })
+                    .inner;
+                if clicked {
+                    app.actions.push(Action::PickContact(contact));
+                }
+            }
+        });
+    cancel_row(app, ui);
+}
+
+fn confirm_send_contact(app: &mut App, ui: &mut egui::Ui, chat: &str, contact: &str) {
+    let palette = app.palette;
+    let locale = app.locale;
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space,
+                    repeat: true,
+                    ..
+                }
+            )
+        })
+    });
+    title(ui, app, &crate::i18n::gettext(locale, "Send contact"));
+    let name = app.card_name(contact);
+    ui.horizontal(|ui| {
+        let picture = app.avatar(contact);
+        super::widgets::avatar(ui, &palette, &name, contact, 48.0, picture.as_deref());
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            super::widgets::rich_text(ui, &name, theme::medium(14.5), palette.text);
+            if let Some(phone) = crate::model::phone_of(contact) {
+                theme::text(
+                    ui,
+                    crate::util::phone(phone),
+                    theme::regular(13.0),
+                    palette.secondary,
+                );
+            }
+        });
+    });
+    ui.add_space(6.0);
+    let question = crate::a11y::fill(
+        &crate::i18n::gettext(locale, "Send {contact}'s contact to {chat}?"),
+        &[("contact", &name), ("chat", &app.chat_title_of(chat))],
+    );
+    theme::paragraph(ui, question, theme::regular(13.5), palette.text);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let send =
+                theme::pill_button(ui, &palette, &crate::i18n::gettext(locale, "Send"), true);
+            if std::mem::take(&mut app.focus_send_contact) {
+                send.request_focus();
+            }
+            if send.clicked() && !send.double_clicked() {
+                app.actions.push(Action::SendContact {
+                    account: app.account().id.clone(),
+                    chat: chat.to_owned(),
+                    contact: contact.to_owned(),
+                    name,
+                });
+                app.actions.push(Action::CloseDialog);
+            }
+            if theme::pill_button(ui, &palette, &crate::i18n::gettext(locale, "Cancel"), false)
+                .clicked()
+            {
+                app.actions.push(Action::CloseDialog);
+            }
+        })
+    });
+}
+
+/// Contacts eligible to share: saved contacts even if their chat is locked,
+/// and people in unlocked direct chats.
+pub(crate) fn shareable_contacts(app: &App, needle: &str) -> Vec<String> {
+    let digits: String = needle.chars().filter(char::is_ascii_digit).collect();
+    let number_query = !digits.is_empty()
+        && needle
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-().".contains(c));
+    let mut ids: Vec<String> = app
+        .contacts
+        .keys()
+        .chain(
+            app.chats
+                .iter()
+                .filter(|chat| chat.kind == crate::model::ChatKind::Direct)
+                .map(|chat| &chat.id),
+        )
+        .filter(|id| crate::model::phone_of(id).is_some() && app.me.as_deref() != Some(id.as_str()))
+        .filter(|id| {
+            let saved = app
+                .contacts
+                .get(*id)
+                .and_then(|c| c.full_name.as_deref())
+                .is_some_and(|name| !name.is_empty());
+            saved
+                || app
+                    .chat(id)
+                    .is_some_and(|chat| chat.kind == crate::model::ChatKind::Direct && !chat.locked)
+        })
+        .filter(|id| {
+            needle.is_empty()
+                || crate::util::search_matches(
+                    &crate::util::search_key(&app.display_name(id)),
+                    needle,
+                )
+                || crate::model::phone_of(id).is_some_and(|phone| {
+                    phone.contains(needle) || (number_query && phone.contains(&digits))
+                })
+        })
+        .cloned()
+        .collect();
+    ids.sort_by_key(|id| crate::util::search_key(&app.display_name(id)));
+    ids.dedup();
+    ids
+}
+
 /// The people New chat and New call offer, by name: the contacts and the
 /// one-to-one chats, without ourselves or a locked chat, matching `needle`
 /// (a `search_key`) by name or number.
@@ -854,7 +1025,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
     let footer_rect = footer.min_rect();
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new(("forward-layout", "footer")), footer_rect)
+        data.insert_temp(egui::Id::unique(("forward-layout", "footer")), footer_rect)
     });
     if app.forward_reviewing {
         theme::text(
@@ -878,7 +1049,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
             });
         #[cfg(any(test, feature = "demo"))]
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("forward-layout", "list")), list.inner_rect)
+            data.insert_temp(egui::Id::unique(("forward-layout", "list")), list.inner_rect)
         });
         #[cfg(not(any(test, feature = "demo")))]
         let _ = list;
@@ -888,7 +1059,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
     let search = super::widgets::search_field(
         ui,
         &palette,
-        egui::Id::new("forward-search"),
+        egui::Id::unique("forward-search"),
         &mut app.forward_search,
         "Search chats",
         width,
@@ -932,7 +1103,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
                 theme::reveal_focus(&response);
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
+                        egui::Role::Button,
                         ui.is_enabled(),
                         app.forward_recipients.contains(&chat.id),
                         &title,
@@ -940,7 +1111,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
                 });
                 #[cfg(any(test, feature = "demo"))]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("forward-recipient", &chat.id)), rect)
+                    data.insert_temp(egui::Id::unique(("forward-recipient", &chat.id)), rect)
                 });
                 let selected = app.forward_recipients.contains(&chat.id);
                 let blocked = full && !selected;
@@ -1011,7 +1182,7 @@ fn forward(app: &mut App, ui: &mut egui::Ui, chat: &str, messages: &[String]) {
         });
     #[cfg(any(test, feature = "demo"))]
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new(("forward-layout", "list")), list.inner_rect)
+        data.insert_temp(egui::Id::unique(("forward-layout", "list")), list.inner_rect)
     });
     #[cfg(not(any(test, feature = "demo")))]
     let _ = list;
@@ -1164,7 +1335,7 @@ fn title(ui: &mut egui::Ui, app: &mut App, label: &str) {
             #[cfg(any(test, feature = "demo"))]
             if matches!(app.dialog, Some(Dialog::Forward { .. })) {
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("forward-layout", "close")), close.rect)
+                    data.insert_temp(egui::Id::unique(("forward-layout", "close")), close.rect)
                 });
             }
             if close.clicked() {
@@ -1288,8 +1459,17 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     title(ui, app, &crate::i18n::gettext(app.locale, "About"));
     ui.horizontal(|ui| {
-        let (logo, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
-        theme::mark(ui, logo.center(), 44.0);
+        let style = app.settings.gb.app_icon_style;
+        let uri = match style {
+            crate::gb::AppIconStyle::ZapFastPlus => "bytes://about-app-icon/zapfast-plus",
+            crate::gb::AppIconStyle::WhatsAppDesktop => "bytes://about-app-icon/whatsapp-desktop",
+            crate::gb::AppIconStyle::WhatsAppPlus => "bytes://about-app-icon/whatsapp-plus",
+            crate::gb::AppIconStyle::ZapFastPlusRed => "bytes://about-app-icon/zapfast-plus-red",
+        };
+        ui.add(
+            egui::Image::from_bytes(uri, crate::util::app_icon_png(style))
+                .fit_to_exact_size(egui::Vec2::splat(44.0)),
+        );
         ui.vertical(|ui| {
             theme::text(ui, "ZapFast Plus", theme::bold(17.0), palette.text);
             let version_label = crate::i18n::gettext(app.locale, "Version {version}")
@@ -1675,7 +1855,7 @@ fn maker_tab(
     let (rect, response) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
     theme::reveal_focus(&response);
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
     });
     if ui.is_rect_visible(rect) {
         let radius = CornerRadius::same(13);
@@ -2897,7 +3077,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 inset(ui, &mut |ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut draft.pack_name)
-                            .id(egui::Id::new("sticker-maker-pack-name"))
+                            .id(egui::Id::unique("sticker-maker-pack-name"))
                             .hint_text(
                                 egui::RichText::new(gettext(
                                     locale,
@@ -2921,7 +3101,7 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
                 inset(ui, &mut |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.emojis)
-                            .id(egui::Id::new("sticker-maker-emojis"))
+                            .id(egui::Id::unique("sticker-maker-emojis"))
                             .hint_text(
                                 egui::RichText::new(gettext(
                                     locale,
@@ -2998,7 +3178,7 @@ fn maker_primary_button(
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
     theme::reveal_focus(&response);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let fill = if !enabled {
@@ -3671,7 +3851,7 @@ fn pair_with_phone(app: &mut App, ui: &mut egui::Ui) {
         palette.secondary,
     );
     ui.add_space(4.0);
-    let id = egui::Id::new("pair-phone");
+    let id = egui::Id::unique("pair-phone");
     let submit = ui.memory(|memory| memory.has_focus(id))
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let field = Frame::new()
@@ -3785,7 +3965,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
     macro_rules! edit {
         ($buffer:expr, $salt:literal, $hint:expr, $width:expr) => {
             egui::TextEdit::singleline($buffer)
-                .id(egui::Id::new($salt))
+                .id(egui::Id::unique($salt))
                 .hint_text(
                     egui::RichText::new($hint)
                         .color(palette.dim)
@@ -3838,7 +4018,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         first_name_hint.as_ref(),
                         half
                     )
-                    .horizontal_align(first_align)
+                    .align(egui::Align2([first_align, Align::TOP]))
                     .layouter(&mut layouter),
                 )
             });
@@ -3850,7 +4030,7 @@ fn new_contact(app: &mut App, ui: &mut egui::Ui) {
                         surname_hint.as_ref(),
                         half
                     )
-                    .horizontal_align(last_align)
+                    .align(egui::Align2([last_align, Align::TOP]))
                     .layouter(&mut layouter),
                 )
             });
@@ -3992,7 +4172,7 @@ pub(super) fn disappearing_timer_row(
 /// Where the disappearing-message timer row was drawn, for tests: what it
 /// said and where it landed, and nothing at all when no row was drawn.
 pub fn disappearing_timer_id() -> egui::Id {
-    egui::Id::new("disappearing-timer")
+    egui::Id::unique("disappearing-timer")
 }
 
 /// The timer row as drawn, for tests.
@@ -4018,7 +4198,7 @@ pub(super) fn danger_button(ui: &mut egui::Ui, app: &mut App, label: &str) -> eg
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
     });
     if ui.is_rect_visible(rect) {
         let fill = if response.hovered() {
@@ -4074,7 +4254,7 @@ mod tests {
                 |ui| {
                     let mut row_ui = egui::Ui::new(
                         ui.ctx().clone(),
-                        egui::Id::new("timer-row-test"),
+                        egui::Id::unique("timer-row-test"),
                         egui::UiBuilder::new().max_rect(bounds),
                     );
                     *slot.borrow_mut() = Some(super::disappearing_timer_row(

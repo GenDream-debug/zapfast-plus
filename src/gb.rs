@@ -220,6 +220,39 @@ fn default_true() -> bool {
     true
 }
 
+/// Icon used for the window, tray, About dialog, and installed launcher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIconStyle {
+    /// Custom emerald-teal/slate lightning bolt icon (fork default).
+    #[default]
+    ZapFastPlus,
+    /// Opt-in WhatsApp Desktop icon.
+    WhatsAppDesktop,
+    /// Opt-in WhatsApp Plus icon.
+    WhatsAppPlus,
+    /// Opt-in upstream classic red icon.
+    ZapFastPlusRed,
+}
+
+impl AppIconStyle {
+    pub const ALL: [Self; 4] = [
+        Self::ZapFastPlus,
+        Self::WhatsAppDesktop,
+        Self::WhatsAppPlus,
+        Self::ZapFastPlusRed,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ZapFastPlus => "ZapFast Plus",
+            Self::WhatsAppDesktop => "WhatsApp Desktop",
+            Self::WhatsAppPlus => "WhatsApp Plus",
+            Self::ZapFastPlusRed => "ZapFast Plus (Classic Red)",
+        }
+    }
+}
+
 fn default_max_inline_video_mb() -> u32 {
     64
 }
@@ -1031,6 +1064,9 @@ pub struct GbSettings {
     pub send_images_hd: bool,
 
     // --- Interface e organização (26-30) ---
+    /// Icon used by the window, Dock, tray, About dialog and installed launcher.
+    #[serde(default)]
+    pub app_icon_style: AppIconStyle,
     /// 26. Show GB-style top tabs (Conversas, Não lidas, Grupos, Favoritos) in chat list.
     pub classic_chat_tabs: bool,
     /// 27a. Allow pinning more than 3 chats locally at the top of the list.
@@ -1147,6 +1183,7 @@ impl Default for GbSettings {
             reminders: Vec::new(),
             cycle_all_voice_speeds: true,
             send_images_hd: true,
+            app_icon_style: AppIconStyle::default(),
             classic_chat_tabs: false,
             unlimited_local_pins: true,
             local_pinned_chats: Vec::new(),
@@ -2214,6 +2251,24 @@ pub fn format_local_short(ts: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_icon_choice_defaults_to_the_fork_and_survives_settings_round_trip() {
+        let old: GbSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.app_icon_style, AppIconStyle::ZapFastPlus);
+        for choice in [
+            AppIconStyle::WhatsAppDesktop,
+            AppIconStyle::WhatsAppPlus,
+            AppIconStyle::ZapFastPlusRed,
+            AppIconStyle::ZapFastPlus,
+        ] {
+            let mut changed = old.clone();
+            changed.app_icon_style = choice;
+            let restored: GbSettings =
+                serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+            assert_eq!(restored.app_icon_style, choice);
+        }
+    }
 
     #[test]
     fn quick_reply_expands_on_space_and_on_send() {

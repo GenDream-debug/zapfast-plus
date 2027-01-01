@@ -245,6 +245,11 @@ pub enum Command {
     FetchLinkPreview {
         url: String,
     },
+    SendContact {
+        chat: ChatId,
+        contact: ChatId,
+        name: String,
+    },
     SendLocation {
         chat: ChatId,
         latitude: f64,
@@ -401,6 +406,7 @@ pub enum Command {
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
     },
     /// Stars or unstars one archived message.
     SetStar {
@@ -1582,10 +1588,19 @@ pub enum Event {
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
         messages: Vec<Message>,
         /// Whether the archive held more matches than `messages` carries, so
         /// the pane can say so instead of dropping them silently.
         truncated: bool,
+    },
+    /// An in-chat search failed; the matching page can be requested again.
+    ChatSearchFailed {
+        chat: ChatId,
+        query: String,
+        from: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
     },
     /// One chat's media, documents and links, newest first, for the info
     /// panel, or why they could not be listed.

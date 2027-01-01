@@ -60,6 +60,7 @@ mod interactive;
 mod link_preview;
 mod link_preview_setting;
 mod link_watch;
+mod mp4_index;
 mod new_group;
 mod poll_history;
 mod polls;
@@ -5311,8 +5312,13 @@ impl Worker {
                     // edit a group's info; a group we left has nothing to ask.
                     && (chat.info_locked.is_some() || chat.left)
                     && (chat.group_description.is_some() || chat.left)
-                    // Nor its permissions and admins, before group management.
-                    && (chat.group_settings.is_some() || chat.left)
+                    // Nor its permissions and admins, before group management,
+                    // nor its members' usernames, before those were kept.
+                    && (chat
+                        .group_settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.member_usernames.is_some())
+                        || chat.left)
                     // Nor its parent community hierarchy on archives created before community tracking.
                     && (chat.left
                         || chat.is_community
@@ -5429,6 +5435,16 @@ impl Worker {
                     let (participants, admin) =
                         new_group::group_members(&metadata.participants, &me, &lids);
                     let settings = group_admin::settings_of(&metadata, &lids);
+                    let hidden = participants
+                        .iter()
+                        .filter(|id| crate::model::phone_of(id).is_none())
+                        .count();
+                    if hidden > 0 {
+                        let named = settings.member_usernames.as_ref().map_or(0, BTreeMap::len);
+                        log::info!(
+                            "group metadata: {named} of {hidden} members without a number have a username"
+                        );
+                    }
                     let numbers = new_group::known_numbers(&metadata.participants);
                     if !numbers.is_empty() {
                         let _ = commands.send(Command::LearnNumbers(numbers));
@@ -9135,6 +9151,7 @@ impl Worker {
             | Command::SendSticker { chat, .. }
             | Command::SendGif { chat, .. }
             | Command::SendLocation { chat, .. }
+            | Command::SendContact { chat, .. }
             | Command::CreatePoll { chat, .. } => Some(chat),
             // A batch goes to every recipient or to none of them.
             Command::Forward { to_chats, .. }
@@ -9277,6 +9294,11 @@ impl Worker {
                 preview,
             } => self.send_text(chat, text, quoting, mentions, preview),
             Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
+            Command::SendContact {
+                chat,
+                contact,
+                name,
+            } => self.send_contact(chat, &contact, name),
             Command::SendLocation {
                 chat,
                 latitude,
@@ -9453,7 +9475,8 @@ impl Worker {
                 query,
                 from,
                 until,
-            } => self.search_chat_messages(chat, query, from, until),
+                limit,
+            } => self.search_chat_messages(chat, query, from, until, limit),
             Command::LoadStarred => self.emit_starred(),
             Command::SetStar {
                 chat,
@@ -14172,10 +14195,6 @@ impl Worker {
         }
     }
 
-    /// How many in-chat matches the pane lists. One more is asked for, so a
-    /// full page can be told apart from a truncated one.
-    const CHAT_SEARCH_LIMIT: usize = 80;
-
     /// Answers the info panel with a chat's media, documents and links, or
     /// with why they could not be listed. A listing asked for while private
     /// content is withheld waits, as a transcript page does, so the panel is
@@ -14205,6 +14224,58 @@ impl Worker {
         self.emit(Event::ChatShared { request, result });
     }
 
+    /// Sends a named phone number as a WhatsApp contact card.
+    fn send_contact(&mut self, chat: ChatId, contact: &str, name: String) {
+        let Some(phone) = crate::model::phone_of(contact) else {
+            self.emit(Event::Error("This contact has no phone number".into()));
+            return;
+        };
+        let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
+            self.emit(Event::Error(
+                "Connect to WhatsApp to send this contact".into(),
+            ));
+            return;
+        };
+        let name = card_line(&name);
+        let vcard = contact_vcard(&name, phone);
+        let mut message = outgoing_contact(&name, &vcard);
+        let expiration = self.apply_ephemeral(&chat, &mut message);
+        let id = client.generate_message_id().into_string();
+        let row = Message {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: self.me(),
+            sender_name: None,
+            from_me: true,
+            timestamp: crate::util::now(),
+            content: Content::Contact {
+                display_name: name,
+                vcard,
+            },
+            status: Delivery::Pending,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+        };
+        self.store_message(row, Some(message.encode_to_vec()), None);
+        tokio::spawn(send_outgoing(
+            client,
+            self.commands.clone(),
+            chat,
+            jid,
+            id,
+            message,
+            expiration,
+            None,
+        ));
+    }
+
     /// Answers the in-chat search with its matches.
     fn search_chat_messages(
         &mut self,
@@ -14212,19 +14283,17 @@ impl Worker {
         query: String,
         from: Option<i64>,
         until: Option<i64>,
+        limit: usize,
     ) {
-        match self.archive.search_chat_messages(
-            &chat,
-            &query,
-            from,
-            until,
-            Self::CHAT_SEARCH_LIMIT + 1,
-        ) {
+        match self
+            .archive
+            .search_chat_messages(&chat, &query, from, until, limit.saturating_add(1))
+        {
             Ok(mut messages) => {
                 // The extra row is not shown: it is how the pane learns the
                 // archive held more, so it can say the list was cut.
-                let truncated = messages.len() > Self::CHAT_SEARCH_LIMIT;
-                messages.truncate(Self::CHAT_SEARCH_LIMIT);
+                let truncated = messages.len() > limit;
+                messages.truncate(limit);
                 for message in &mut messages {
                     self.polish(message);
                 }
@@ -14233,11 +14302,21 @@ impl Worker {
                     query,
                     from,
                     until,
+                    limit,
                     messages,
                     truncated,
                 });
             }
-            Err(error) => self.emit(Event::Error(format!("Could not search: {error}"))),
+            Err(error) => {
+                self.emit(Event::Error(format!("Could not search: {error}")));
+                self.emit(Event::ChatSearchFailed {
+                    chat,
+                    query,
+                    from,
+                    until,
+                    limit,
+                });
+            }
         }
     }
 
@@ -16815,6 +16894,33 @@ fn silence_everyone(context: &mut wa::ContextInfo) {
 /// A location message: the coordinates and nothing else, because a computer
 /// has no place name to send. A quote rides inside the location, where a
 /// phone puts it.
+/// Strip control characters so a name cannot inject a vCard property.
+fn card_line(name: &str) -> String {
+    name.split(char::is_control)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn contact_vcard(name: &str, phone: &str) -> String {
+    let name = card_line(name)
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,");
+    format!(
+        "BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nTEL;type=CELL;waid={phone}:+{phone}\nEND:VCARD"
+    )
+}
+
+fn outgoing_contact(name: &str, vcard: &str) -> wa::Message {
+    let mut message = wa::Message::default();
+    let mut contact = wa::message::ContactMessage::default();
+    contact.display_name = Some(name.to_owned());
+    contact.vcard = Some(vcard.to_owned());
+    message.contact_message = MessageField::some(contact);
+    message
+}
+
 fn outgoing_location(
     latitude: f64,
     longitude: f64,
@@ -18361,6 +18467,20 @@ async fn prepare_video_from_path(
         (path.to_path_buf(), size, false)
     };
 
+    let (send_path, move_temp) = if is_mp4 && !move_temp {
+        let source = send_path.clone();
+        let directory = transcode_dir.to_path_buf();
+        match tokio::task::spawn_blocking(move || mp4_index::index_first_file(&source, &directory))
+            .await
+            .map_err(|error| error.to_string())??
+        {
+            Some(indexed) => (indexed, true),
+            None => (send_path, false),
+        }
+    } else {
+        (send_path, move_temp)
+    };
+
     if uploading.is_some_and(Uploading::cancelled) {
         if move_temp {
             let _ = tokio::fs::remove_file(&send_path).await;
@@ -18594,6 +18714,10 @@ async fn prepare_media(
     let size = bytes.len() as u64;
     let mime_owned = mime.to_owned();
     if whatsapp_video_mime(mime) {
+        // Phones refuse an MP4 whose index follows its media.
+        let bytes = tokio::task::spawn_blocking(move || mp4_index::index_first(bytes))
+            .await
+            .map_err(|error| error.to_string())?;
         // The picture, size, and length phones show before downloading it.
         // Reading a second of frames takes a moment, so off the runtime.
         let poster = {
@@ -20492,6 +20616,17 @@ mod tests {
         assert!(played_receipt_goes(false, true));
         // Off, but the library does not know yet: it would tell the sender.
         assert!(!played_receipt_goes(false, false));
+    }
+
+    #[test]
+    fn sent_contact_card_escapes_names_and_carries_the_whatsapp_number() {
+        let card = contact_vcard("Ana; Jo, Jr\\ Filho", "5511999990000");
+        assert!(card.contains("FN:Ana\\; Jo\\, Jr\\\\ Filho"));
+        assert!(card.contains("TEL;type=CELL;waid=5511999990000:+5511999990000"));
+        let message = outgoing_contact("Ana", &card);
+        let contact = message.contact_message.as_option().expect("contact");
+        assert_eq!(contact.display_name.as_deref(), Some("Ana"));
+        assert_eq!(contact.vcard.as_deref(), Some(card.as_str()));
     }
 
     #[test]
@@ -25406,7 +25541,10 @@ mod receipt_tests {
                 info_locked: true,
                 admin: true,
                 subject_generation: 0,
-                settings: Default::default(),
+                settings: crate::model::GroupSettings {
+                    member_usernames: Some(Default::default()),
+                    ..Default::default()
+                },
                 settings_generation: 0,
             })
             .await;
@@ -25416,6 +25554,13 @@ mod receipt_tests {
         assert!(row.can_edit_info());
         worker.request_group_info(chat, false);
         assert!(worker.group_info_queue.is_empty(), "nothing left to ask");
+
+        worker
+            .archive
+            .set_group_settings(chat, &Default::default())
+            .unwrap();
+        worker.request_group_info(chat, false);
+        assert_eq!(worker.group_info_queue.pop_front().as_deref(), Some(chat));
     }
 
     /// WhatsApp's lock and unlock notices change who may edit at once.

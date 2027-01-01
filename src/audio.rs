@@ -133,6 +133,9 @@ pub struct Player {
     bars: HashMap<String, Vec<u8>>,
     /// Message whose clip just played to its end, waiting to be taken.
     finished: Option<String>,
+    /// The last message that played to its end and its length, which its
+    /// bubble still shows once the samples are gone.
+    ended: Option<(String, Duration)>,
 }
 
 struct Loaded {
@@ -145,7 +148,6 @@ struct Loaded {
     /// Restart position in the clip's own timeline.
     base: Duration,
     paused: bool,
-    done: bool,
 }
 
 struct Stretching {
@@ -184,6 +186,7 @@ impl Player {
             stretching: None,
             bars: HashMap::new(),
             finished: None,
+            ended: None,
         }
     }
 
@@ -209,9 +212,9 @@ impl Player {
     /// Whether `message` is still playing at an earlier speed while the
     /// compression for the chosen one builds.
     pub fn preparing_speed(&self, message: &str) -> bool {
-        self.loaded.as_ref().is_some_and(|loaded| {
-            loaded.message == message && !loaded.done && loaded.factor != self.speed
-        })
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.message == message && loaded.factor != self.speed)
     }
 
     /// The samples that play at `speed` and the speed they represent: the
@@ -313,13 +316,10 @@ impl Player {
         }
     }
 
-    /// Plays or pauses a message. Finished clips restart; new clips decode first.
+    /// Plays or pauses a message. New and finished clips decode first.
     pub fn toggle(&mut self, message: &str, path: &Path) -> Result<(), String> {
         match self.loaded.as_mut() {
             Some(loaded) if loaded.message == message => {
-                if loaded.done {
-                    return self.restart(0.0);
-                }
                 if self.output.is_none() {
                     // Paused clips release their player so the shared device
                     // can sleep. Reopen it at the remembered position.
@@ -365,7 +365,7 @@ impl Player {
             || self
                 .loaded
                 .as_ref()
-                .is_some_and(|loaded| loaded.message == message && !loaded.done)
+                .is_some_and(|loaded| loaded.message == message)
     }
 
     /// Clears the loaded clip and releases the output device.
@@ -377,14 +377,26 @@ impl Player {
         self.stretching = None;
         // A clip the reader stopped is not one that played to its end.
         self.finished = None;
+        self.ended = None;
+    }
+
+    /// Lets go of a clip that played to its end: the output device, the
+    /// samples (11.5 MB a minute) and their faster copies. Played again, it
+    /// decodes again.
+    fn finish(&mut self) {
+        let Some(loaded) = self.loaded.take() else {
+            return;
+        };
+        self.output = None;
+        self.stretches.clear();
+        self.stretching = None;
+        self.finished = Some(loaded.message.clone());
+        self.ended = Some((loaded.message, clip_length(loaded.samples.len())));
     }
 
     /// The message of the clip in the player, until it ends.
     pub fn current(&self) -> Option<&str> {
-        self.loaded
-            .as_ref()
-            .filter(|loaded| !loaded.done)
-            .map(|loaded| loaded.message.as_str())
+        self.loaded.as_ref().map(|loaded| loaded.message.as_str())
     }
 
     /// Plays or pauses the clip in the player, whichever chat is on screen.
@@ -407,7 +419,6 @@ impl Player {
             factor: 1.0,
             base: Duration::from_secs(1),
             paused: true,
-            done: false,
         });
     }
 
@@ -419,11 +430,7 @@ impl Player {
 
     /// Whether audio is currently playing.
     pub fn is_playing(&self) -> bool {
-        self.decoding.is_some()
-            || self
-                .loaded
-                .as_ref()
-                .is_some_and(|loaded| !loaded.paused && !loaded.done)
+        self.decoding.is_some() || self.loaded.as_ref().is_some_and(|loaded| !loaded.paused)
     }
 
     pub fn status(&self, message: &str) -> Status {
@@ -438,13 +445,6 @@ impl Player {
         match &self.loaded {
             Some(loaded) if loaded.message == message => {
                 let total = clip_length(loaded.samples.len());
-                if loaded.done {
-                    return Status {
-                        state: State::Idle,
-                        position: Duration::ZERO,
-                        total,
-                    };
-                }
                 let position = self
                     .output
                     .as_ref()
@@ -461,13 +461,37 @@ impl Player {
                     total,
                 }
             }
-            _ => Status::IDLE,
+            _ => match &self.ended {
+                Some((ended, total)) if ended == message => Status {
+                    total: *total,
+                    ..Status::IDLE
+                },
+                _ => Status::IDLE,
+            },
         }
     }
 
     /// Generated waveform for a decoded clip.
     pub fn bars(&self, message: &str) -> Option<&[u8]> {
         self.bars.get(message).map(Vec::as_slice)
+    }
+
+    /// Takes a decoded clip, paused at `start` until the output opens: if it
+    /// cannot, play tries again, with the faster copy on its way.
+    fn take_decoded(&mut self, message: String, samples: Vec<f32>, start: f32) {
+        let samples = Arc::new(samples);
+        self.bars
+            .entry(message.clone())
+            .or_insert_with(|| voice::waveform(&samples));
+        self.loaded = Some(Loaded {
+            message,
+            buffer: Arc::clone(&samples),
+            factor: 1.0,
+            base: clip_length(samples.len()).mul_f32(start.clamp(0.0, 1.0)),
+            samples,
+            paused: true,
+        });
+        self.ensure_stretch();
     }
 
     /// Handles completed decodes and finished playback once per frame.
@@ -485,21 +509,8 @@ impl Player {
             if samples.is_empty() {
                 return Err("The clip is empty".to_owned());
             }
-            let samples = Arc::new(samples);
-            self.bars
-                .entry(message.clone())
-                .or_insert_with(|| voice::waveform(&samples));
-            self.loaded = Some(Loaded {
-                message,
-                buffer: Arc::clone(&samples),
-                factor: 1.0,
-                samples,
-                base: Duration::ZERO,
-                paused: false,
-                done: false,
-            });
+            self.take_decoded(message, samples, start);
             self.restart(start)?;
-            self.ensure_stretch();
         }
         let compressed = self
             .stretching
@@ -513,17 +524,11 @@ impl Player {
             self.ensure_stretch();
         }
         self.recover_output()?;
-        let ended = match (&mut self.loaded, &self.output) {
-            (Some(loaded), Some((_, sink))) if !loaded.done && !loaded.paused && sink.empty() => {
-                loaded.done = true;
-                true
-            }
-            _ => false,
-        };
-        if ended {
-            // Release the device after playback ends.
-            self.output = None;
-            self.finished = self.loaded.as_ref().map(|loaded| loaded.message.clone());
+        if let (Some(loaded), Some((_, sink))) = (&self.loaded, &self.output)
+            && !loaded.paused
+            && sink.empty()
+        {
+            self.finish();
         }
         Ok(())
     }
@@ -549,7 +554,7 @@ impl Player {
             return Ok(());
         };
         loaded.base = position;
-        let paused = loaded.paused || loaded.done;
+        let paused = loaded.paused;
         let fraction = fraction_of(position, loaded.samples.len());
         let recent = self
             .output_failed
@@ -618,7 +623,6 @@ impl Player {
         loaded.base =
             Duration::from_secs_f64(fraction.clamp(0.0, 1.0) as f64 * total.as_secs_f64());
         loaded.paused = false;
-        loaded.done = false;
         Ok(())
     }
 }
@@ -657,8 +661,20 @@ fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
         .map_err(|error| format!("Could not decode the audio: {error}"))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
-    let interleaved: Vec<f32> = decoder.collect();
+    let limit = voice::RATE as usize * 2 * voice::LONGEST_CLIP_SECONDS as usize;
+    let interleaved: Vec<f32> = decoder.take(limit + 1).collect();
+    if interleaved.len() > limit || too_long(interleaved.len(), channels, rate) {
+        return Err("Could not decode the audio: it is too long to play".to_owned());
+    }
     Ok(voice::mono_at_rate(&interleaved, channels, rate))
+}
+
+/// Whether `samples` interleaved over `channels` at `rate` last longer than
+/// `voice::LONGEST_CLIP_SECONDS`. The sample budget alone lets a low-rate
+/// file through, and resampling it to 48 kHz would multiply it.
+fn too_long(samples: usize, channels: u16, rate: u32) -> bool {
+    let frames = samples as u64 / u64::from(channels.max(1));
+    frames > u64::from(rate) * voice::LONGEST_CLIP_SECONDS
 }
 
 type Outcome = Arc<Mutex<Option<Result<Vec<f32>, String>>>>;
@@ -1046,6 +1062,27 @@ pub fn recording_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_clip_waits_paused_with_its_faster_copy_on_the_way() {
+        let mut player = Player::new(Waker::default());
+        player.set_speed(2.0);
+        player.take_decoded("clip".to_owned(), vec![0.0; 48_000], 0.5);
+        let status = player.status("clip");
+        assert_eq!(status.state, State::Paused);
+        assert_eq!(status.position, Duration::from_millis(500));
+        assert_eq!(player.stretching.as_ref().map(|job| job.factor), Some(2.0));
+    }
+
+    #[test]
+    fn a_low_rate_file_is_bounded_by_its_time_not_its_samples() {
+        let hour = voice::LONGEST_CLIP_SECONDS as usize;
+        assert!(!too_long(48_000 * 2 * hour, 2, 48_000));
+        assert!(too_long(48_000 * 2 * hour + 2, 2, 48_000));
+        assert!(too_long(48_000 * 2 * hour, 2, 8_000));
+        assert!(too_long(48_000, 1, 1));
+        assert!(!too_long(48_000, 1, 48_000));
+    }
 
     /// A stepped recorder keeps recording, but its levels stop asking the
     /// window for frames of their own; unstepped, they ask again.
@@ -1449,7 +1486,6 @@ mod tests {
             factor: 1.5,
             base: Duration::ZERO,
             paused: false,
-            done: false,
         };
         let mut stretches = vec![(1.5, Arc::clone(&one_and_a_half))];
 
@@ -1480,7 +1516,6 @@ mod tests {
             factor: 1.0,
             base: Duration::ZERO,
             paused: true,
-            done: false,
         });
         assert!(!player.preparing_speed("clip"));
         player.speed = 2.0;

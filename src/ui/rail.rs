@@ -40,12 +40,12 @@ const LIGHTS_CLEARANCE: f32 = theme::TOP_BAR_HEIGHT / 2.0 + 12.0;
 
 /// Where the rail was laid out, for layout tests.
 pub(crate) fn rect_id() -> egui::Id {
-    egui::Id::new("nav-rail")
+    egui::Id::unique("nav-rail")
 }
 
 /// Stable id of a destination's button, for tests and the demo.
 pub fn destination_id(destination: Destination) -> egui::Id {
-    egui::Id::new(("nav-rail-destination", destination as u8))
+    egui::Id::unique(("nav-rail-destination", destination as u8))
 }
 
 /// How far the macOS traffic lights reach past the rail: what a header
@@ -458,7 +458,7 @@ fn destination_button(
     };
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
+            egui::Role::Button,
             ui.is_enabled(),
             lit,
             spoken.as_str(),
@@ -525,12 +525,12 @@ fn destination_button(
 
 /// Stable id of the collapsible Plus/Privacy chevron toggle button.
 pub fn plus_tools_toggle_id() -> egui::Id {
-    egui::Id::new("nav-rail-plus-tools")
+    egui::Id::unique("nav-rail-plus-tools")
 }
 
 /// Stable id of the upward Plus/Privacy floating tray area.
 pub fn plus_tools_tray_id() -> egui::Id {
-    egui::Id::new("nav-rail-plus-tools-tray")
+    egui::Id::unique("nav-rail-plus-tools-tray")
 }
 
 /// Single subtle chevron button (`^` collapsed, `v` expanded) replacing the
@@ -553,7 +553,7 @@ fn plus_tools_toggle(app: &mut App, ui: &mut egui::Ui, palette: &Palette) -> Rec
     };
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             app.plus_tools_open,
             label.as_ref(),
@@ -614,7 +614,7 @@ fn plus_tools_toggle(app: &mut App, ui: &mut egui::Ui, palette: &Palette) -> Rec
 /// Slides smoothly upward above the chevron button without shifting bottom icons.
 fn plus_tools_tray(app: &mut App, ctx: &egui::Context, palette: &Palette, chevron_rect: Rect) {
     let open_t = ctx.animate_bool_with_time(
-        egui::Id::new("rail-plus-tools-anim"),
+        egui::Id::unique("rail-plus-tools-anim"),
         app.plus_tools_open,
         0.16,
     );
@@ -702,7 +702,7 @@ fn plus_tools_tray(app: &mut App, ctx: &egui::Context, palette: &Palette, chevro
                         .on_hover_text(tip.clone());
                     resp.widget_info(|| {
                         egui::WidgetInfo::selected(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             ui.is_enabled(),
                             active,
                             tip.as_str(),

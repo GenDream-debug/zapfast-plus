@@ -31,7 +31,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
 
     // Fullscreen blurred backdrop covering the entire window behind the modal.
-    egui::Area::new(egui::Id::new("zapfast-update-backdrop"))
+    egui::Area::new(egui::Id::unique("zapfast-update-backdrop"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -50,6 +50,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
 
+    // A click raises the layer it lands on. Tied to the backdrop, the dialog
+    // rises with it and stays right above the blur.
+    let layer = |id| egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(id));
+    ctx.set_sublayer(layer("zapfast-update-backdrop"), layer("zapfast-update"));
+
     let frame = Frame::new()
         .fill(palette.overlay)
         .stroke(Stroke::new(1.2, palette.accent))
@@ -58,7 +63,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .shadow(palette.modal_shadow());
 
     egui::Window::new(gettext(locale, "New update available"))
-        .id(egui::Id::new("zapfast-update"))
+        .id(egui::Id::unique("zapfast-update"))
         .order(egui::Order::Foreground)
         .title_bar(false)
         .resizable(false)
@@ -220,7 +225,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         );
                     });
                 }
-                DownloadState::Idle | DownloadState::Failed(_) => {
+                _ => {
                     if let DownloadState::Failed(error) = &app.update_download {
                         message(ui, error, palette.danger);
                         ui.add_space(8.0);
@@ -333,3 +338,95 @@ fn message(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
 
 #[allow(dead_code)]
 fn _keep_rect_import(_: Rect) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: egui::Vec2 = vec2(1000.0, 700.0);
+    const OUTSIDE: egui::Pos2 = egui::pos2(20.0, 20.0);
+
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                events,
+                ..Default::default()
+            },
+            |ui| show(app, ui.ctx()),
+        );
+        output.textures_delta.clear();
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, ctx, vec![button]);
+        }
+        frame(app, ctx, Vec::new());
+    }
+
+    fn top_layer(ctx: &egui::Context) -> Option<egui::Id> {
+        ctx.layer_id_at((SCREEN / 2.0).to_pos2())
+            .map(|layer| layer.id)
+    }
+
+    fn app(root: &std::path::Path) -> (App, egui::Context) {
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.update = Some(crate::updates::Release {
+            version: "99.0.0".into(),
+            url: "https://example.com/release".into(),
+            published_at: None,
+        });
+        app.show_update = true;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        (app, ctx)
+    }
+
+    #[test]
+    fn a_click_on_the_backdrop_leaves_the_dialog_on_top() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = app(root.path());
+        app.update_download = DownloadState::Downloading {
+            received: 8_000_000,
+            total: 20_000_000,
+        };
+        assert_eq!(top_layer(&ctx), Some(egui::Id::unique("zapfast-update")));
+
+        click(&mut app, &ctx, OUTSIDE);
+        assert!(app.actions.is_empty(), "a download keeps the dialog open");
+        assert_eq!(top_layer(&ctx), Some(egui::Id::unique("zapfast-update")));
+    }
+
+    #[test]
+    fn a_dialog_closed_from_the_backdrop_opens_on_top_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = app(root.path());
+
+        click(&mut app, &ctx, OUTSIDE);
+        assert!(matches!(app.actions.as_slice(), [Action::CloseUpdate]));
+        app.actions.clear();
+        app.show_update = false;
+        frame(&mut app, &ctx, Vec::new());
+
+        app.show_update = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, Vec::new());
+        }
+        assert_eq!(top_layer(&ctx), Some(egui::Id::unique("zapfast-update")));
+    }
+}

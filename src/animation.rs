@@ -97,24 +97,24 @@ type Delivery = (PathBuf, Option<Decoded>, bool);
 struct Inbox(Arc<Mutex<Vec<Delivery>>>);
 
 fn cache(ctx: &egui::Context) -> Cache {
-    cache_for(ctx, egui::Id::new("default"))
+    cache_for(ctx, egui::Id::unique("default"))
 }
 
 fn cache_for(ctx: &egui::Context, scope: egui::Id) -> Cache {
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Cache>(egui::Id::new(("animations", scope)))
+        data.get_temp_mut_or_default::<Cache>(egui::Id::unique(("animations", scope)))
             .clone()
     })
 }
 
 #[cfg(test)]
 fn inbox(ctx: &egui::Context) -> Inbox {
-    inbox_for(ctx, egui::Id::new("default"))
+    inbox_for(ctx, egui::Id::unique("default"))
 }
 
 fn inbox_for(ctx: &egui::Context, scope: egui::Id) -> Inbox {
     ctx.data_mut(|data| {
-        data.get_temp_mut_or_default::<Inbox>(egui::Id::new(("animation-inbox", scope)))
+        data.get_temp_mut_or_default::<Inbox>(egui::Id::unique(("animation-inbox", scope)))
             .clone()
     })
 }
@@ -140,7 +140,7 @@ pub fn frame(ui: &egui::Ui, path: &Path, rect: egui::Rect, animate: bool) -> Fra
 /// Resets a cached animation's playback clock back to frame 0 so replaying
 /// starts cleanly from the beginning without re-decoding from disk.
 pub fn restart(ctx: &egui::Context, path: &Path) {
-    let cache = cache_for(ctx, egui::Id::new("default"));
+    let cache = cache_for(ctx, egui::Id::unique("default"));
     if let Ok(mut animations) = cache.0.lock()
         && let Some(Entry::Ready(playing)) = animations.entries.get_mut(path)
     {
@@ -164,7 +164,7 @@ pub fn frame_synced(
         path,
         rect,
         animate,
-        egui::Id::new("default"),
+        egui::Id::unique("default"),
         sync_position,
     )
 }
@@ -552,21 +552,33 @@ fn decode_still(path: &Path) -> Option<Decoded> {
 
 /// Decodes animated GIF with the `image` crate.
 fn decode_image(path: &Path, extension: &str, limit: usize) -> Option<Decoded> {
-    use image::AnimationDecoder;
     if extension != "gif" {
         return decode_webp(path, limit);
     }
-    let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let frames = image::codecs::gif::GifDecoder::new(reader)
-        .ok()?
-        .into_frames();
+    decode_gif(&image_source(path)?, limit)
+}
+
+/// Decodes animated GIF within the same limits as stills and WebP. The
+/// `image` crate's GIF decoder starts without limits, and its frames are
+/// composited on a canvas of the size the file declares, so a file of a few
+/// bytes could ask for gigabytes before a single pixel was read.
+fn decode_gif(bytes: &[u8], limit: usize) -> Option<Decoded> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    decoder.set_limits(image_limits()).ok()?;
     let mut decoded = Vec::new();
-    for frame in frames.take(limit) {
+    for frame in decoder.into_frames().take(limit) {
         let frame = frame.ok()?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay = Duration::from_millis(u64::from(numerator / denominator.max(1)).max(20));
         let image = frame.into_buffer();
+        let image = if limit == 1 && (image.width() > MAX_WIDTH || image.height() > MAX_WIDTH) {
+            image::DynamicImage::ImageRgba8(image)
+                .thumbnail(MAX_WIDTH, MAX_WIDTH)
+                .to_rgba8()
+        } else {
+            image
+        };
         decoded.push((to_color_image(&image), delay));
     }
     Some(Decoded { frames: decoded })
@@ -750,9 +762,9 @@ pub(crate) fn decode_mp4_rgba(bytes: &[u8], max_frames: usize) -> Option<Mp4Fram
     let decoded = decode_mp4_from(std::io::Cursor::new(bytes), size, max_frames)?;
     let mut frames = Vec::with_capacity(decoded.frames.len());
     for (img, delay) in decoded.frames {
-        let [w, h] = img.size;
+        let [w, h] = img.resolution();
         let raw: Vec<u8> = img
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|p| p.to_srgba_unmultiplied())
             .collect();
@@ -779,9 +791,9 @@ pub struct Poster {
 }
 
 fn color_image_to_rgb(frame: ColorImage) -> Option<image::RgbImage> {
-    let [frame_width, frame_height] = frame.size;
+    let [frame_width, frame_height] = frame.resolution();
     let rgb = frame
-        .pixels
+        .pixels()
         .iter()
         .flat_map(|pixel| {
             let [r, g, b, _] = pixel.to_srgba_unmultiplied();
@@ -1435,7 +1447,17 @@ pub(crate) fn avcc_to_annex_b(out: &mut Vec<u8>, sample: &[u8]) {
     }
 }
 
+fn ffmpeg_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "mp4" | "m4v" | "mov" | "3gp" | "3gpp" | "quicktime" | "x-m4v" => Some("mov"),
+        "webm" | "mkv" | "x-matroska" => Some("matroska"),
+        _ => None,
+    }
+}
+
 fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
+    let format = ffmpeg_format(path)?;
     if !ffmpeg_present() {
         return None;
     }
@@ -1443,6 +1465,10 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -1465,7 +1491,15 @@ fn decode_with_ffmpeg(path: &Path, limit: usize) -> Option<Decoded> {
     let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(2) & !1;
     let fps = 15u32;
     let mut child = crate::ffmpeg::command()
-        .args(["-v", "error", "-i"])
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            format,
+            "-i",
+        ])
         .arg(path)
         .args([
             "-an",
@@ -1547,7 +1581,7 @@ mod tests {
             image::RgbImage::from_pixel(64, 48, image::Rgb([80, 120, 180]))
                 .save(&path)
                 .unwrap();
-            assert_eq!(decode(&path, 1).unwrap().frames[0].0.size, [64, 48]);
+            assert_eq!(decode(&path, 1).unwrap().frames[0].0.resolution(), [64, 48]);
         }
         let path = dir.path().join("animated.webp");
         let mut encoder = webp_animation::Encoder::new((64, 48)).unwrap();
@@ -1556,7 +1590,7 @@ mod tests {
             encoder.add_frame(&frame, index as i32 * 100).unwrap();
         }
         std::fs::write(&path, &*encoder.finalize(200).unwrap()).unwrap();
-        assert_eq!(decode(&path, 1).unwrap().frames[0].0.size, [64, 48]);
+        assert_eq!(decode(&path, 1).unwrap().frames[0].0.resolution(), [64, 48]);
     }
 
     /// Tall animated posters stay bounded while playback retains its previous resolution.
@@ -1572,13 +1606,51 @@ mod tests {
         std::fs::write(&path, &*encoder.finalize(200).unwrap()).unwrap();
         let poster = decode(&path, 1).unwrap();
         assert_eq!(poster.frames.len(), 1);
-        let size = poster.frames[0].0.size;
+        let size = poster.frames[0].0.resolution();
         assert!(size.into_iter().all(|side| side <= MAX_WIDTH as usize));
         assert!((size[0] as f32 / size[1] as f32 - 320.0 / 4096.0).abs() < 0.005);
         let playback = decode(&path, MAX_FRAMES).unwrap();
         assert_eq!(playback.frames.len(), 2);
-        assert_eq!(playback.frames[0].0.size, [320, 4096]);
+        assert_eq!(playback.frames[0].0.resolution(), [320, 4096]);
         assert_eq!(poster.frames[0].1, playback.frames[0].1);
+    }
+
+    fn gif_bytes(width: u32, height: u32, frames: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for index in 0..frames {
+                let shade = if index % 2 == 0 { 40 } else { 200 };
+                let frame = image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(width, height, image::Rgba([shade, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                );
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_gif_declaring_a_huge_canvas_is_refused() {
+        let mut bytes = gif_bytes(1, 1, 2);
+        assert!(decode_gif(&bytes, MAX_FRAMES).is_some());
+        bytes[6..10].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(decode_gif(&bytes, 1).is_none());
+        assert!(decode_gif(&bytes, MAX_FRAMES).is_none());
+    }
+
+    #[test]
+    fn tall_gif_posters_bound_both_sides() {
+        let bytes = gif_bytes(64, 2048, 2);
+        let poster = decode_gif(&bytes, 1).unwrap();
+        let size = poster.frames[0].0.resolution();
+        assert!(size.into_iter().all(|side| side <= MAX_WIDTH as usize));
+        let playback = decode_gif(&bytes, MAX_FRAMES).unwrap();
+        assert_eq!(playback.frames.len(), 2);
+        assert_eq!(playback.frames[0].0.resolution(), [64, 2048]);
     }
 
     /// JPEG orientation rotates the poster's pixels, not just its reported dimensions.
@@ -1609,9 +1681,9 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let decoded = decode(&path, 1).unwrap();
         let poster = &decoded.frames[0].0;
-        assert_eq!(poster.size, [160, 320]);
-        let top = poster.pixels[80 * 160 + 80];
-        let bottom = poster.pixels[240 * 160 + 80];
+        assert_eq!(poster.resolution(), [160, 320]);
+        let top = poster.pixels()[80 * 160 + 80];
+        let bottom = poster.pixels()[240 * 160 + 80];
         assert!(top.r() > 200 && top.b() < 30, "red rotates to the top");
         assert!(
             bottom.b() > 200 && bottom.r() < 30,
@@ -1691,7 +1763,7 @@ mod tests {
             };
             assert!(
                 texture
-                    .size()
+                    .resolution()
                     .into_iter()
                     .all(|side| side <= MAX_WIDTH as usize)
             );
@@ -1777,9 +1849,9 @@ mod tests {
         let decoded = decode(&path, MAX_FRAMES).expect("decodes");
         assert_eq!(decoded.frames.len(), 2);
         let second = &decoded.frames[1].0;
-        let old = second.pixels[8 * second.width() + 8];
+        let old = second.pixels()[8 * second.width() + 8];
         assert_eq!(old.a(), 0, "the first frame's square is gone: {old:?}");
-        let new = second.pixels[48 * second.width() + 48];
+        let new = second.pixels()[48 * second.width() + 48];
         assert!(new.a() > 200, "the second frame's square shows: {new:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1857,7 +1929,7 @@ mod tests {
             ]
         );
         assert_eq!(decoded.frames.len(), 15);
-        assert_eq!(decoded.frames[0].0.size, [64, 48]);
+        assert_eq!(decoded.frames[0].0.resolution(), [64, 48]);
         let total: Duration = decoded.frames.iter().map(|(_, delay)| *delay).sum();
         assert_eq!(total, Duration::from_millis(2800), "the whole loop plays");
         let _ = std::fs::remove_dir_all(dir);
@@ -2388,8 +2460,8 @@ mod tests {
     #[test]
     fn releasing_a_scope_drops_its_frames_and_only_its_own() {
         let ctx = egui::Context::default();
-        let scope = egui::Id::new("released");
-        let default = egui::Id::new("default");
+        let scope = egui::Id::unique("released");
+        let default = egui::Id::unique("default");
         let decoded = || Decoded {
             frames: vec![(
                 ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
@@ -2914,7 +2986,7 @@ mod probe {
         eprintln!(
             "{} frames of {:?}, first delay {:?}, in {:?}",
             decoded.frames.len(),
-            decoded.frames[0].0.size,
+            decoded.frames[0].0.resolution(),
             decoded.frames[0].1,
             started.elapsed()
         );

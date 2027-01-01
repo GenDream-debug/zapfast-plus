@@ -11,6 +11,16 @@ use crate::emoji;
 use crate::model::Delivery;
 use crate::theme::{self, Icon, Palette};
 
+/// Applies a requested scroll position when the area is next drawn. egui 0.38
+/// keeps its stored scroll state private and accepts offsets on the builder.
+pub fn scroll_offset_later(ctx: &egui::Context, id: egui::Id, offset: Vec2) {
+    ctx.data_mut(|data| data.insert_temp(id.with("pending-offset"), offset));
+}
+
+pub fn take_scroll_offset(ctx: &egui::Context, id: egui::Id) -> Option<Vec2> {
+    ctx.data_mut(|data| data.remove_temp::<Vec2>(id.with("pending-offset")))
+}
+
 /// Laid-out text and its color emoji placements.
 pub struct Line {
     pub galley: std::sync::Arc<egui::Galley>,
@@ -26,13 +36,13 @@ impl Line {
     pub fn paint(&self, ui: &Ui, pos: egui::Pos2, fallback: Color32) {
         let response = ui.interact(
             Rect::from_min_size(pos, self.size()),
-            ui.id()
+            ui.scope_id()
                 .with(("painted-text", pos.x.to_bits(), pos.y.to_bits())),
             Sense::hover(),
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Label,
+                egui::Role::Label,
                 ui.is_enabled(),
                 &self.accessible_text,
             )
@@ -189,7 +199,7 @@ pub fn scrolling_text(
         Sense::hover(),
     );
     response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     let overflow = line.size().x - rect.width();
     // The clock starts when this text shows here, and again whenever it was
     // missing from the previous pass (the view closed, or the text changed).
@@ -267,11 +277,11 @@ pub fn selectable_rich_text(
     let line = line(ui, text, font, color, width, 1);
     let (rect, response) = ui.allocate_exact_size(line.size(), Sense::CLICK | Sense::DRAG);
     response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     // Register emoji placements so copied text restores the original sequences.
     if let Some(rows) = ui.ctx().data(|data| {
         data.get_temp::<std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>>(
-            egui::Id::new("copy-rows"),
+            egui::Id::unique("copy-rows"),
         )
     }) {
         rows.lock()
@@ -301,6 +311,15 @@ pub fn selectable_rich_text(
 /// released once it leaves the screen.
 pub fn file_image(ui: &Ui, path: &Path) -> egui::Image<'static> {
     let uri = crate::util::image_uri(path);
+    crate::image_cache::touch(ui.ctx(), &uri);
+    egui::Image::new(uri)
+}
+
+/// An image for a local file shown at no more than `size` points, decoded
+/// only as large as that needs ([`crate::bounded_image::scaled_uri`]) and
+/// registered like [`file_image`].
+pub fn scaled_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
+    let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
     crate::image_cache::touch(ui.ctx(), &uri);
     egui::Image::new(uri)
 }
@@ -338,7 +357,7 @@ pub fn clickable_avatar(
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, size / 2.0);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
     });
     if ui.is_rect_visible(rect) {
         paint_avatar(ui, palette, rect, name, id, picture);
@@ -357,7 +376,9 @@ pub fn paint_avatar(
     let size = rect.width();
     let mut painted = false;
     if let Some(picture) = picture {
-        let image = file_image(ui, picture)
+        // Decoded at the size drawn: a profile picture is 640 pixels a
+        // side, and the chat list shows dozens of them at a tenth of that.
+        let image = scaled_image(ui, picture, Vec2::splat(size))
             .fit_to_exact_size(Vec2::splat(size))
             .corner_radius(size / 2.0);
         if let Ok(egui::load::TexturePoll::Ready { .. }) =
@@ -554,7 +575,7 @@ pub fn submenu<R>(
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
     theme::reveal_focus(&response);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
     });
     note_menu_row(ui, response.id, label);
     let open = egui::Popup::is_id_open(
@@ -669,7 +690,7 @@ pub fn menu_item_focusable(
     theme::reveal_focus(&response);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             enabled && ui.is_enabled(),
             accessible,
         )
@@ -746,7 +767,7 @@ struct MenuRows {
 }
 
 fn menu_rows_id() -> egui::Id {
-    egui::Id::new("menu-rows")
+    egui::Id::unique("menu-rows")
 }
 
 /// Notes a menu row that takes focus, for [`menu_letters`].
@@ -1109,7 +1130,7 @@ pub fn search_field(
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::ZERO)
         .desired_width(field_rect.width())
-        .horizontal_align(align)
+        .align(egui::Align2([align, egui::Align::TOP]))
         .layouter(&mut layouter)
         .show(&mut child);
     ui.ctx().data_mut(|data| {
@@ -1347,7 +1368,7 @@ pub fn round_check(
     enabled: bool,
     label: &str,
 ) -> bool {
-    let id = ui.id().with(("round-check", key));
+    let id = ui.scope_id().with(("round-check", key));
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1357,7 +1378,7 @@ pub fn round_check(
     theme::reveal_focus(&response);
     theme::focus_outline(ui, id, rect.expand(3.0), rect.width() / 2.0 + 3.0);
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label)
+        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, checked, label)
     });
     if ui.is_rect_visible(rect) {
         let radius = rect.width() / 2.0 - 1.0;
@@ -2156,7 +2177,7 @@ pub fn dotted_chip(
             label.to_owned()
         };
         egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
+            egui::Role::Button,
             ui.is_enabled(),
             selected,
             label,
@@ -2168,6 +2189,49 @@ pub fn dotted_chip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_avatar_decodes_its_picture_at_the_size_drawn() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("picture.jpg");
+        image::RgbImage::from_pixel(640, 640, image::Rgb([90, 120, 200]))
+            .save(&path)
+            .unwrap();
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        let palette = Palette::dark();
+        let uri = crate::bounded_image::scaled_uri(&path, Vec2::splat(48.0), 1.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let texture = loop {
+            let mut texture = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(48.0));
+                paint_avatar(ui, &palette, rect, "Ada", "ada@s.whatsapp.net", Some(&path));
+                if let Ok(egui::load::TexturePoll::Ready { texture: ready }) =
+                    egui::Image::new(uri.clone()).load_for_size(ui.ctx(), Vec2::splat(48.0))
+                {
+                    texture = Some(ready);
+                }
+            });
+            output.textures_delta.clear();
+            if let Some(texture) = texture {
+                break texture;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the picture never loaded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(texture.size, Vec2::splat(640.0), "it keeps its own size");
+        let pixels = ctx
+            .tex_manager()
+            .read()
+            .meta(texture.id)
+            .expect("an allocated texture")
+            .resolution;
+        assert_eq!(pixels, [64, 64], "decoded at the drawn size, rounded up");
+    }
 
     /// A menu open over a button, with a row for each of `labels` (one
     /// starting with `~` disabled), its first row focused, and the frames

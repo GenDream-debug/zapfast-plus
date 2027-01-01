@@ -408,6 +408,11 @@ pub fn agent() -> ureq::Agent {
     agent
 }
 
+/// Installs the `ring` crypto provider for rustls once per process.
+pub fn https_ready() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// The Settings proxy as a reqwest proxy. reqwest reads the environment
 /// itself when this is `None`.
 pub fn reqwest_proxy() -> Option<reqwest::Proxy> {
